@@ -1,48 +1,72 @@
 #!/usr/bin/env bash
-# Build and run the Wi-Fi simulations with ns-3.
+# Build and run the Wi-Fi 5/6 ping simulation with ns-3.
 #
-# Usage:
-#   ./run.sh wifi5 [ns-3 args...]        e.g. ./run.sh wifi5 --numClients=20 --run=3
-#   ./run.sh sweep wifi5 [runs]          clients 5..50, runs 1..N (default 5)
+#   ./run.sh build                       compile sim/wifi-ping.cc
+#   ./run.sh sim [options]               one run, e.g. --standard=ac --numClients=20
+#   ./run.sh sweep --out=DIR [sweep options] [--option=v1,v2,...]
+#                                        parameter sweep, in parallel (see README)
+#   ./run.sh aggregate FILE.csv          mean and 95% CI per configuration
+#   ./run.sh test                        quick end-to-end check
+#   ./run.sh help                        program options
 #
-# NS3_DIR can point to another ns-3 checkout (default: ~/ns-3.49).
+# NS3_DIR points to the ns-3 tree (default ~/ns-3.49; /opt/ns-3.49 in Docker).
 set -euo pipefail
 
 NS3_DIR="${NS3_DIR:-$HOME/ns-3.49}"
 HERE="$(cd "$(dirname "$0")" && pwd)"
-RESULTS="$HERE/results"
-mkdir -p "$RESULTS"
+SRC="$HERE/sim/wifi-ping.cc"
+PY="python3 -I"
 
-[ -x "$NS3_DIR/ns3" ] || { echo "ns-3 not found at $NS3_DIR (set NS3_DIR)"; exit 1; }
+die() { echo "error: $*" >&2; exit 1; }
+[ -x "$NS3_DIR/ns3" ] || die "ns-3 not found at $NS3_DIR (set NS3_DIR)"
 
-# ns-3 scratch target names cannot contain spaces, so copy under a clean name.
-sync_source() {
-  case "$1" in
-    wifi5) cp "$HERE/Wi-Fi 5.cpp" "$NS3_DIR/scratch/wifi5.cc" ;;
-    wifi6) cp "$HERE/Wi-Fi 6.cpp" "$NS3_DIR/scratch/wifi6.cc" ;;
-    *) echo "unknown program: $1 (use wifi5 or wifi6)"; exit 1 ;;
-  esac
+# Path of the compiled program (name depends on the ns-3 build profile).
+binary() {
+  local b
+  # ns3.49-wifi-ping-optimized, -debug, ... or no suffix (release profile)
+  b=$(ls "$NS3_DIR"/build/scratch/ns3*-wifi-ping "$NS3_DIR"/build/scratch/ns3*-wifi-ping-* \
+        2>/dev/null | head -1 || true)
+  [ -n "$b" ] || die "program not built; run ./run.sh build"
+  echo "$b"
 }
 
-if [ "${1:-}" = "sweep" ]; then
-  prog="${2:?program}"; runs="${3:-5}"
-  sync_source "$prog"
-  out="$RESULTS/${prog}_sweep.csv"
-  rm -f "$out"
-  (cd "$NS3_DIR" && ./ns3 build "scratch/$prog" >/dev/null)
-  for n in 5 10 15 20 25 30 40 50; do
-    for r in $(seq 1 "$runs"); do
-      echo ">> $prog clients=$n run=$r"
-      (cd "$NS3_DIR" && ./ns3 run --no-build "scratch/$prog --numClients=$n --run=$r --output=$out") \
-        | grep -E 'Packet Loss|Avg:' || true
-    done
-  done
-  echo "Sweep results: $out"
-  exit 0
-fi
+build() {
+  # Copy only if changed, so ns-3 does not rebuild needlessly.
+  if ! cmp -s "$SRC" "$NS3_DIR/scratch/wifi-ping.cc"; then
+    cp "$SRC" "$NS3_DIR/scratch/wifi-ping.cc"
+  fi
+  local log; log=$(mktemp)
+  if ! (cd "$NS3_DIR" && ./ns3 build wifi-ping) >"$log" 2>&1; then
+    cat "$log" >&2; rm -f "$log"; die "build failed"
+  fi
+  rm -f "$log"
+}
 
-prog="${1:?usage: ./run.sh wifi5 [args...]}"; shift
-sync_source "$prog"
-args="$*"
-case "$args" in *--output=*) ;; *) args="$args --output=$RESULTS/${prog}_results.csv" ;; esac
-cd "$NS3_DIR" && ./ns3 run "scratch/$prog $args"
+cmd="${1:-help}"; shift || true
+case "$cmd" in
+  build)
+    build; bin=$(binary) || exit 1; echo "built: $bin" ;;
+  sim)
+    build
+    mkdir -p "$HERE/results"
+    args=("$@")
+    printf '%s\n' "${args[@]:-}" | grep -q -- '^--output=' \
+      || args+=("--output=$HERE/results/results.csv")
+    bin=$(binary) || exit 1
+    exec "$bin" "${args[@]}" ;;
+  sweep)
+    build
+    bin=$(binary) || exit 1
+    exec $PY "$HERE/tools/sweep.py" --binary "$bin" "$@" ;;
+  aggregate)
+    exec $PY "$HERE/tools/aggregate.py" "$@" ;;
+  test)
+    build
+    bin=$(binary) || exit 1
+    exec $PY "$HERE/tools/sweep.py" --binary "$bin" --selftest ;;
+  help|-h|--help)
+    sed -n '2,12p' "$0"
+    if b=$(binary 2>/dev/null); then echo; "$b" --help; fi ;;
+  *)
+    die "unknown command: $cmd (try ./run.sh help)" ;;
+esac
