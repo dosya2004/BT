@@ -1,7 +1,7 @@
-# ns-3 environment for the Wi-Fi 5 / Wi-Fi 6 ping simulations.
+# ns-3 environment for the Wi-Fi 5 / Wi-Fi 6 simulations (wifi-ping and library).
 #
 # The image contains only ns-3; the simulation sources are mounted at /work at
-# run time (see ../docker.sh), so editing the .cpp files needs no image rebuild.
+# run time (see ../docker.sh), so editing sim/*.cc needs no image rebuild.
 FROM ubuntu:24.04
 
 ARG NS3_VERSION=3.49
@@ -24,7 +24,7 @@ WORKDIR /opt/ns-${NS3_VERSION}
 # like "optimized" but without -march=native, so the image runs on any CPU of the
 # same architecture.
 RUN ./ns3 configure --build-profile=release \
-        --enable-modules="core;network;internet;wifi;mobility;internet-apps" \
+        --enable-modules="core;network;internet;wifi;mobility;internet-apps;applications;point-to-point;propagation;spectrum" \
         --disable-examples --disable-tests \
  && ./ns3 build -j ${JOBS}
 

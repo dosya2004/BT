@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Run the wifi-ping simulation over a parameter grid, in parallel.
+"""Run a simulation program (wifi-ping or library) over a parameter grid, in parallel.
 
 Every --option=v1,v2,... that is not a sweep option below is passed to the
 simulation; the sweep runs every combination of the values, each --runs times
@@ -30,8 +30,10 @@ from pathlib import Path
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import aggregate  # noqa: E402
 
+# Options that only exist for Wi-Fi 6 / with OFDMA (union over both programs);
+# they are dropped from combinations where they do not apply.
 OFDMA_ONLY = ("muStas", "ulOfdma", "dlAck", "muEdcaTimer", "muEdcaAifsn")
-AX_ONLY = ("ofdma",) + OFDMA_ONLY
+AX_ONLY = ("ofdma", "obssPd", "wifi5ClientShare") + OFDMA_ONLY
 RESERVED = ("run", "output")
 
 
@@ -171,8 +173,56 @@ def sweep(binary, out, grid, runs, jobs, dry_run=False):
 
 # ---------------------------------------------------------------- self-test
 
-def selftest(binary):
-    """Short end-to-end runs that check the program and the tooling."""
+LIBRARY_SMALL = ["--students=8", "--apsX=2", "--apsY=1", "--roomX=20", "--roomY=12",
+                 "--webShare=0.2", "--streamShare=0.3", "--callShare=0.3", "--bulkShare=0.1",
+                 "--warmup=2"]
+
+
+def selftest_library(binary, tmp, check):
+    """Small library (2 APs, a dozen devices) for both standards."""
+    print("\nRunning short library simulations...")
+    grid = {"standard": ["ac", "ax"], "duration": ["3"]}
+    for a in LIBRARY_SMALL:
+        k, v = a[2:].split("=", 1)
+        grid[k] = [v]
+    rc = sweep(binary, tmp / "library", grid, runs=1, jobs=os.cpu_count() or 2)
+    check("library sweep completes", rc == 0)
+    rows = aggregate.read_rows([tmp / "library" / "raw.csv"]) if rc == 0 else []
+    check("library: 2 rows", len(rows) == 2, f"{len(rows)} rows")
+    for r in rows:
+        s = r["standard"]
+        check(f"library {s}: probe pings answered",
+              int(r["pingsSent"]) > 0 and float(r["pingLossPct"]) < 5, f"loss {r['pingLossPct']} %")
+        check(f"library {s}: video calls delivered",
+              int(r["callPktsSent"]) > 0 and float(r["callLossPct"]) < 5,
+              f"loss {r['callLossPct']} %")
+        check(f"library {s}: streaming and downloads deliver data",
+              float(r["streamRxMbps"]) > 0 and float(r["bulkRxMbps"]) > 0)
+        ofdma_used = int(r["ppduDlMu"]) + int(r["ppduUlMu"]) > 0
+        check(f"library {s}: OFDMA used only by Wi-Fi 6", ofdma_used == (s == "ax"))
+
+    print("\nChecking library determinism...")
+    outs = [tmp / "l1.csv", tmp / "l2.csv"]
+    for out in outs:
+        subprocess.run([binary, *LIBRARY_SMALL, "--duration=1", f"--output={out}"],
+                       capture_output=True)
+    strip = lambda p: [",".join(l.split(",")[:-1]) for l in open(p)]  # drop wallSeconds
+    check("library: same run number gives identical results", strip(outs[0]) == strip(outs[1]))
+
+    print("\nChecking library error handling...")
+    for bad in (["--width=30"], ["--standard=ax", "--obssPd=-50"],
+                ["--rateControl=thompson", "--apAntennas=4", "--staAntennas=2"],
+                ["--webShare=0.9", "--streamShare=0.9"], ["--channels=5"]):
+        p = subprocess.run([binary, *bad, f"--output={tmp / 'lbad.csv'}"],
+                           capture_output=True, text=True)
+        check(f"library rejects {' '.join(bad)}", p.returncode == 2, p.stderr.strip())
+    p = subprocess.run([binary, "--duration=1", f"--output={tmp / 'd1.csv'}"],
+                       capture_output=True, text=True)
+    check("library refuses a wifi-ping CSV", p.returncode == 2, p.stderr.strip())
+
+
+def selftest(binary, library=None):
+    """Short end-to-end runs that check the programs and the tooling."""
     failures = []
 
     def check(name, cond, detail=""):
@@ -220,6 +270,9 @@ def selftest(binary):
                            capture_output=True, text=True)
         check("refuses CSV with a different header", p.returncode == 2, p.stderr.strip())
 
+        if library:
+            selftest_library(library, tmp, check)
+
     print(f"\n{'ALL TESTS PASSED' if not failures else f'{len(failures)} TEST(S) FAILED'}")
     return 1 if failures else 0
 
@@ -227,7 +280,8 @@ def selftest(binary):
 def main():
     ap = argparse.ArgumentParser(
         description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
-    ap.add_argument("--binary", required=True, help="compiled wifi-ping program")
+    ap.add_argument("--binary", required=True, help="compiled simulation program")
+    ap.add_argument("--library-binary", help=argparse.SUPPRESS)  # for --selftest
     ap.add_argument("--out", type=Path, help="output directory")
     ap.add_argument("--runs", type=int, default=5, help="replications per configuration")
     ap.add_argument("--jobs", type=int, default=os.cpu_count() or 2,
@@ -237,7 +291,7 @@ def main():
     opts, extra = ap.parse_known_args()
 
     if opts.selftest:
-        return selftest(opts.binary)
+        return selftest(opts.binary, opts.library_binary)
     if opts.out is None:
         ap.error("--out is required")
     if opts.runs < 1 or opts.jobs < 1:

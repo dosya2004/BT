@@ -1,11 +1,13 @@
 #!/usr/bin/env python3
-"""Summarise wifi-ping result rows: mean and 95% confidence interval per configuration.
+"""Summarise simulation result rows: mean and 95% confidence interval per configuration.
 
     aggregate.py FILE.csv [FILE.csv ...] [--out summary.csv]
 
-Rows are grouped by every configuration column except the RNG run number; each
-group's runs are treated as independent replications. The confidence interval
-uses Student's t distribution. Only the Python standard library is used.
+Works for both programs (wifi-ping and library). In their CSV files every column
+before "run" is configuration and every column after it is a result. Rows are
+grouped by the configuration; each group's runs are treated as independent
+replications. The confidence interval uses Student's t distribution. Only the
+Python standard library is used.
 """
 
 import argparse
@@ -15,10 +17,19 @@ import statistics
 import sys
 from pathlib import Path
 
-METRICS = ["lossPct", "rttMean", "rttP50", "rttP95", "rttP99", "rttMax", "rttStd",
-           "bgUpRxMbps", "bgDownRxMbps", "assocTime", "ppduDlMu", "ppduUlMu"]
-NOT_CONFIG = set(METRICS) | {"run", "pingsSent", "pingsReceived", "rttMin", "ppduTotal",
-                             "wallSeconds"}
+# Result columns that are bookkeeping rather than metrics.
+NOT_METRIC = {"wallSeconds"}
+
+# Metrics shown in the printed table, per program, in this order (if present).
+TABLE = [
+    # wifi-ping
+    ("lossPct", "loss %"), ("rttP50", "p50 ms"), ("rttP95", "p95 ms"), ("rttP99", "p99 ms"),
+    ("rttMean", "mean ms"), ("bgUpRxMbps", "up Mbit/s"), ("bgDownRxMbps", "down Mbit/s"),
+    # library
+    ("pingP50", "ping p50"), ("pingP95", "ping p95"), ("pingLossPct", "ping loss %"),
+    ("callDelayP95", "call p95 ms"), ("callLossPct", "call loss %"),
+    ("webLoadP95", "web p95 ms"), ("streamPct", "stream %"), ("bulkRxMbps", "bulk Mbit/s"),
+]
 
 # Two-sided 95% Student t critical values by degrees of freedom.
 _T95 = {1: 12.706, 2: 4.303, 3: 3.182, 4: 2.776, 5: 2.571, 6: 2.447, 7: 2.365, 8: 2.306,
@@ -44,18 +55,33 @@ def read_rows(paths):
     return rows
 
 
+def split_columns(columns):
+    """(configuration columns, metric columns) of a result file."""
+    columns = list(columns)
+    if "run" not in columns:
+        sys.exit("error: no 'run' column; not a result file of these programs")
+    i = columns.index("run")
+    return columns[:i], [c for c in columns[i + 1:] if c not in NOT_METRIC]
+
+
 def summarise(rows):
     if not rows:
         return []
-    config_cols = [c for c in rows[0] if c not in NOT_CONFIG]
+    config_cols, metrics = split_columns(rows[0])
     groups = {}
     for r in rows:
         groups.setdefault(tuple(r[c] for c in config_cols), []).append(r)
     out = []
     for key, members in groups.items():
-        g = {"config": dict(zip(config_cols, key)), "n": len(members), "stats": {}}
-        for m in METRICS:
-            vals = [float(r[m]) for r in members if r.get(m, "") != ""]
+        g = {"config": dict(zip(config_cols, key)), "n": len(members), "stats": {},
+             "metrics": metrics}
+        for m in metrics:
+            vals = []
+            for r in members:
+                try:
+                    vals.append(float(r.get(m, "")))
+                except ValueError:
+                    pass  # empty: metric not applicable in this run
             if not vals:
                 continue
             mean = statistics.fmean(vals)
@@ -78,13 +104,14 @@ def write_summary(groups, path):
     if not groups:
         return
     config_cols = list(groups[0]["config"])
-    header = config_cols + ["n"] + [f"{m}_{s}" for m in METRICS for s in ("mean", "sd", "ci95")]
+    metrics = groups[0]["metrics"]
+    header = config_cols + ["n"] + [f"{m}_{s}" for m in metrics for s in ("mean", "sd", "ci95")]
     with open(path, "w", newline="") as f:
         w = csv.writer(f)
         w.writerow(header)
         for g in groups:
             row = [g["config"][c] for c in config_cols] + [g["n"]]
-            for m in METRICS:
+            for m in metrics:
                 mean, sd, ci = g["stats"].get(m, (math.nan,) * 3)
                 row += [_fmt(mean, 6), _fmt(sd, 6), _fmt(ci, 6)]
             w.writerow(row)
@@ -101,10 +128,7 @@ def print_table(groups):
         return
     cols = [c for c in groups[0]["config"]
             if len({g["config"][c] for g in groups}) > 1] or ["standard"]
-    shown = [("lossPct", "loss %"), ("rttP50", "p50 ms"), ("rttP95", "p95 ms"),
-             ("rttP99", "p99 ms"), ("rttMean", "mean ms")]
-    if any("bgUpRxMbps" in g["stats"] or "bgDownRxMbps" in g["stats"] for g in groups):
-        shown += [("bgUpRxMbps", "up Mbit/s"), ("bgDownRxMbps", "down Mbit/s")]
+    shown = [(m, label) for m, label in TABLE if any(m in g["stats"] for g in groups)]
 
     def cell(g, m):
         if m not in g["stats"]:

@@ -1,13 +1,20 @@
 # Wi-Fi 5 vs Wi-Fi 6 latency simulation (ns-3)
 
-An [ns-3](https://www.nsnam.org) simulation that compares ping latency and loss of
-**802.11ac (Wi-Fi 5)** and **802.11ax (Wi-Fi 6)**: one access point, *N* clients
-around it. Each client pings the AP at a fixed interval; optional UDP background
-traffic loads the network. One program (`sim/wifi-ping.cc`) covers both standards,
-and every run appends one CSV row containing its full configuration and results.
+[ns-3](https://www.nsnam.org) simulations that compare **802.11ac (Wi-Fi 5)** and
+**802.11ax (Wi-Fi 6)**. Two programs, each covering both standards; every run
+appends one CSV row containing its full configuration and results.
+
+- **`wifi-ping`**: the controlled experiment. One access point, *N* clients on a
+  circle around it, every client pinging the AP; optional UDP background load.
+- **`library`**: a realistic deployment. A busy university library with several
+  ceiling-mounted APs, book stacks, students with laptops and phones running web,
+  video, video-call and download traffic, and a wired network behind the APs. See
+  [The library scenario](#the-library-scenario).
 
 ```
-sim/wifi-ping.cc     the simulation (ns-3.49)
+sim/wifi-ping.cc     controlled single-AP ping experiment (ns-3.49)
+sim/library.cc       library scenario (ns-3.49)
+sim/sim-common.h     helpers shared by both
 run.sh               build / run / sweep / aggregate / test
 tools/sweep.py       parallel parameter sweeps (resumable)
 tools/aggregate.py   mean and 95% confidence interval per configuration
@@ -22,7 +29,7 @@ docker.sh, docker/   the same environment in a container
 git clone --depth 1 --branch ns-3.49 https://gitlab.com/nsnam/ns-3-dev.git ~/ns-3.49
 cd ~/ns-3.49
 ./ns3 configure --build-profile=optimized --disable-examples --disable-tests \
-  --enable-modules="core;network;internet;wifi;mobility;internet-apps;applications;spectrum"
+  --enable-modules="core;network;internet;wifi;mobility;internet-apps;applications;spectrum;propagation;point-to-point"
 ./ns3 build
 ```
 
@@ -33,7 +40,10 @@ this README says `./run.sh`. The repository is mounted into the container, so re
 appear in `./results` and code changes need no image rebuild. The native and Docker
 builds give identical results.
 
-Check the installation with `./run.sh test` (about 10 s).
+Check the installation with `./run.sh test` (a minute or two).
+
+**Editor.** `.vscode/c_cpp_properties.json` points VS Code's C/C++ extension at the
+ns-3 headers in `~/ns-3.49/build/include`, so `#include "ns3/..."` is not flagged.
 
 ## Usage
 
@@ -50,6 +60,12 @@ Check the installation with `./run.sh test` (about 10 s).
 ./run.sh aggregate results/baseline/raw.csv
 
 ./run.sh help        # all program options with defaults
+
+# The library scenario: one run, and a sweep (note --program=library)
+./run.sh library --standard=ax
+./run.sh sweep --program=library --out=results/library --runs=5 \
+    --standard=ac,ax --students=40,80,120
+./run.sh help library
 ```
 
 A sweep runs simulations in parallel (`--jobs`, default: number of CPUs), skips
@@ -63,7 +79,7 @@ would run. Results:
 | `OUT/summary.csv` | per configuration: mean, standard deviation and 95% CI of each metric |
 | `OUT/runs/*.log` | full output of each simulation, for failures |
 
-## Options
+## Options (wifi-ping)
 
 | Option | Default | Meaning |
 |---|---|---|
@@ -94,7 +110,7 @@ would run. Results:
 
 Exit codes: 0 success, 2 invalid option or output file, 3 association timeout.
 
-## Output columns
+## Output columns (wifi-ping)
 
 The configuration columns repeat the options above (`mcs` is `ideal` with ideal rate
 control; OFDMA columns are empty when OFDMA is off). Result columns:
@@ -112,7 +128,7 @@ control; OFDMA columns are empty when OFDMA is off). Result columns:
 A CSV file is never mixed across versions: the program refuses to append to a file
 whose header differs from its own.
 
-## Methodology
+## Methodology (wifi-ping)
 
 **Timeline of a run.** Clients associate (the time this takes grows with *N*). Once
 all are associated, pings and background traffic start, each client at a random
@@ -144,7 +160,7 @@ reporting results):
   waits its 1 s ARP timeout, adding ~1000 ms outliers. Use `--staticArp=false` to
   include ARP.
 
-## Limitations
+## Limitations (wifi-ping)
 
 - **Idealised radio channel:** log-distance path loss only. No fading, walls,
   interference from other networks or hidden nodes; one spatial stream per device.
@@ -161,3 +177,136 @@ reporting results):
   Wake Time, the 2.4 and 6 GHz bands.
 - **Run time:** OFDMA with the spectrum PHY is much slower to simulate (minutes per run
   at 30+ clients). Shorten `--duration` for exploratory sweeps.
+
+## The library scenario
+
+`./run.sh library` simulates a busy university library during exam season, for
+either standard. Every default below can be changed with an option
+(`./run.sh help library`).
+
+### The building
+
+- **One open floor, 40 × 25 m** (`--roomX`, `--roomY`). The first 65% is a
+  reading hall with desks; the far 35% (`--stacksShare`) is book stacks: rows of
+  2 m tall shelves every 2 m (`--shelfSpacing`, `--shelfHeight`), with a cross
+  aisle at each end.
+- **6 access points** on the ceiling at 3 m, in a 3 × 2 grid (`--apsX`, `--apsY`,
+  `--apHeight`): about one per 170 m², a usual high-density design.
+- **Channel plan:** 5 GHz without DFS, as many campus networks do, 40 MHz wide,
+  4 channels (38, 46, 151, 159; `--width`, `--channels`). With 6 APs, some APs
+  share a channel with a neighbour (the CSV column `coChannelAps` says how many),
+  so cells interfere, as in a real dense deployment. Each AP picks the channel
+  whose nearest co-channel AP is farthest away, like a simple RRM.
+- **Wired network:** each AP has a 1 Gbit/s link to a gateway router; the
+  gateway reaches an internet server over a 10 Gbit/s link with 5 ms one-way delay
+  (`--wanDelay`).
+
+### Radio
+
+- **Path loss:** the IEEE 802.11ax (TGax) *enterprise* model, the one the
+  802.11ax task group used to evaluate dense indoor deployments
+  (IEEE 802.11-14/0980r16):
+  `PL(d) = 40.05 + 20·log10(fc/2.4) + 20·log10(min(d,10)) + [d>10]·35·log10(d/10) + 7·W` dB,
+  with log-normal shadowing, σ = 5 dB (`--shadowing`). `W` counts walls; here every
+  shelf row that blocks the line between a device and an AP (below shelf height)
+  counts as one, with 7 dB (`--shelfLoss`).
+- **Devices** transmit at 15 dBm, APs at 14 dBm (`--staTxPower`, `--apTxPower`;
+  high-density deployments turn AP power down). APs have 4 antennas, laptops and
+  phones 2 (`--apAntennas`, `--staAntennas`).
+- **Association:** each device joins the AP it receives most strongly.
+- **Rate control:** `ideal` by default, the best rate for the measured signal
+  quality. With static devices, real rate control converges close to it. See
+  [Workarounds](#workarounds-for-ns-3-behaviour-library) for why not Minstrel.
+- **Guard interval:** each standard's usual setting, 400 ns (short GI) for Wi-Fi 5
+  and 800 ns for Wi-Fi 6 (`--gi`).
+- **Wi-Fi 6 features:** OFDMA (`--ofdma`, `--muStas`, `--ulOfdma`, `--muEdcaTimer`),
+  BSS colouring with OBSS-PD spatial reuse at −72 dBm (`--obssPd`, 0 = off), and
+  optionally a share of older Wi-Fi 5-only devices on the Wi-Fi 6 network
+  (`--wifi5ClientShare`).
+
+### People and traffic
+
+- **80 students** (`--students`), 1.5 devices each on average (`--devicesPerStudent`:
+  everyone has a laptop, half also use a phone), so 120 devices. 90% sit at a desk
+  in the reading hall, 10% stand in the stacks (`--stacksStudentShare`).
+- **Each device does one thing** for the whole run, drawn at random:
+
+| Activity | Share | Model |
+|---|---|---|
+| Web browsing | 40% (`--webShare`) | 3GPP HTTP traffic model (pages with embedded objects, reading time between pages) |
+| Video streaming | 20% (`--streamShare`) | TCP; a 4 s video segment fetched at 4× the bitrate every 4 s; 5 Mbit/s average (`--streamMbps`) |
+| Video call | 10% (`--callShare`) | UDP both ways, 1.5 Mbit/s each (`--callMbps`), 1200-byte packets |
+| Large download | 5% (`--bulkShare`) | one TCP flow, as fast as possible |
+| Idle | the rest | associated, no traffic |
+
+- **Probes:** 2 per AP (`--probes`) at random desks ping the gateway 10 times a
+  second with 56-byte pings (`--pingInterval`, `--pingSize`, `--pingTarget=server` to
+  include the WAN), like a Wi-Fi monitoring sensor.
+
+### Results (CSV columns)
+
+| Column | Meaning |
+|---|---|
+| `devices`, `nWeb`, `nStream`, `nCall`, `nBulk`, `nIdle` | how many devices, and of each activity |
+| `coChannelAps` | APs that share their channel with at least one other AP |
+| `assocTime` | when the last device associated (s) |
+| `pingLossPct`, `pingP50/P95/P99`, `pingMean`, `pingMax` | probe ping loss (%) and RTT (ms) |
+| `callLossPct` | video-call packets lost (%) |
+| `callLatePct` | video-call packets later than 150 ms one way (%; ITU-T G.114 limit for interactive use) |
+| `callDelayP50/P95/P99`, `callJitter` | one-way delay (ms); jitter = mean change between consecutive packets' delays (ms) |
+| `webPages`, `webLoadMean/P50/P95` | pages loaded in the window, page load time (ms) |
+| `streamDemandMbps`, `streamRxMbps`, `streamPct` | video bitrate demanded, delivered, and delivered/demanded (%) |
+| `bulkRxMbps` | total download throughput (Mbit/s) |
+| `ppduTotal`, `ppduDlMu`, `ppduUlMu` | PHY transmissions in the window; of which DL / UL OFDMA |
+
+### Methodology (library)
+
+- **Same room for both standards.** The room layout, who sits where, each
+  device's activity and the shadowing on each link depend only on `--run`, not on
+  the standard. Wi-Fi 5 and Wi-Fi 6 runs with the same `--run` are a paired
+  comparison of the same library, which removes much of the run-to-run noise.
+- **Timeline:** all devices associate; traffic starts (each application at a
+  random moment within its first seconds); after `--warmup` (5 s, so TCP and the
+  players settle) the `--duration` window (30 s) begins. Only packets *sent* in the
+  window count; they may arrive up to `--drain` (1 s) later.
+
+### Workarounds for ns-3 behaviour (library)
+
+These are deliberate and should be mentioned when reporting results:
+
+- *One radio medium per channel.* With all channels on one ns-3 spectrum medium,
+  ns-3.49's PHY aborts ("Invalid WifiPhy state RX") on overlapping receptions from
+  adjacent channels in large scenarios. Each channel is therefore its own medium:
+  co-channel interference between cells is modelled, adjacent-channel leakage is
+  not.
+- *Rate control is `ideal`, not Minstrel.* ns-3's Minstrel-HT under-performs with
+  802.11ax: one Wi-Fi 6 client got 164 Mbit/s with Minstrel against 316 Mbit/s
+  with ideal rate control, while Wi-Fi 5 got 204 vs 216 Mbit/s. That would
+  understate Wi-Fi 6 for reasons that have nothing to do with the standard.
+  `--rateControl=minstrel` and `thompson` remain available; ns-3's Thompson
+  sampling only works when APs and clients have the same number of antennas.
+- *TCP buffers are 4 MB* (ns-3 default: 128 KB), as modern operating systems
+  auto-tune them, so a streaming segment is not dropped by the application.
+- *Beacon-loss disassociation is disabled and ARP caches are pre-filled*, for the
+  same reasons as in `wifi-ping` (see [its methodology](#methodology-wifi-ping)).
+- *APs route instead of bridging.* Each AP is its own IP subnet with a static
+  route to the gateway; a real AP bridges to a VLAN. Forwarding takes no time in
+  ns-3, so the measured delays are the same.
+
+### Limitations (library)
+
+- **Not modelled:** MU-MIMO; power saving (phones' sleep adds downlink delay in
+  reality); Target Wake Time; roaming and moving people; the 2.4 and 6 GHz bands;
+  other floors and neighbouring networks; adjacent-channel interference; DFS
+  channels.
+- **Traffic is simplified:** each device does one activity for the whole run;
+  video calls are constant-rate; the 3GPP web model's pages (tens of KB) are
+  smaller than today's (a few MB), so page load times are optimistic.
+- **ns-3's round-robin OFDMA scheduler** is a reference implementation, not a
+  vendor's; see the OFDMA notes in the [wifi-ping limitations](#limitations-wifi-ping).
+- **Run time:** the default library (132 devices, 6 APs) needs about 3–4 CPU
+  minutes per 10 simulated seconds, Wi-Fi 6 with OFDMA being the slower: roughly
+  11 (Wi-Fi 5) to 14 (Wi-Fi 6) minutes per default run on one Apple-silicon core.
+  Sweeps run one simulation per core; use a shorter `--duration` and fewer
+  `--students` while exploring, and keep the computer awake for long sweeps
+  (on macOS: `caffeinate -i ./run.sh sweep ...`; a closed lid still sleeps).

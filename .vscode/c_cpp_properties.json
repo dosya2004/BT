@@ -1,0 +1,18 @@
+{
+  "configurations": [
+    {
+      "name": "ns-3",
+      "includePath": [
+        "${workspaceFolder}/**",
+        "${env:HOME}/ns-3.49/build/include",
+        "/opt/ns-3.49/build/include"
+      ],
+      "defines": [],
+      "compilerPath": "/usr/bin/clang++",
+      "cStandard": "c17",
+      "cppStandard": "c++23",
+      "intelliSenseMode": "macos-clang-arm64"
+    }
+  ],
+  "version": 4
+}

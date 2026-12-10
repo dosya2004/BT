@@ -1,11 +1,12 @@
 #!/usr/bin/env bash
-# Run the simulation inside the Docker image instead of a local ns-3.
+# Run the simulations inside the Docker image instead of a local ns-3.
 #
 #   ./docker.sh build                    build the image (once; ~15-40 min)
 #   ./docker.sh shell                    interactive shell in the container
 #   ./docker.sh <run.sh command> ...     anything run.sh accepts, e.g.
 #       ./docker.sh test
 #       ./docker.sh sim --standard=ac --numClients=20
+#       ./docker.sh library --standard=ax
 #       ./docker.sh sweep --out=results/s1 --standard=ac,ax --numClients=10,20
 #
 # The repository is mounted at /work, so results land in ./results on the host
