@@ -13,6 +13,7 @@
  */
 
 #include "ns3/applications-module.h"
+#include "ns3/config-store-module.h"
 #include "ns3/core-module.h"
 #include "ns3/internet-apps-module.h"
 #include "ns3/internet-module.h"
@@ -68,8 +69,10 @@ struct SimConfig
     double bgUpMbps = 0.0;          // UDP background load per client, client -> AP
     double bgDownMbps = 0.0;        // UDP background load per client, AP -> client
     bool staticArp = true;          // pre-fill ARP caches
+    bool aggregation = true;        // A-MPDU/A-MSDU; false = one MPDU per transmission
     uint32_t run = 1;               // RNG run number
     std::string output = "results.csv";
+    std::string saveConfig;         // write all ns-3 attributes to this file
 
     // Resolved from the above by Validate().
     uint32_t mcsValue = 0;
@@ -166,10 +169,11 @@ const std::vector<std::string> kCsvColumns = {
     // configuration
     "standard", "numClients", "distance", "width", "mcs", "rateControl", "gi", "phy", "ofdma",
     "muStas", "ulOfdma", "dlAck", "muEdcaTimer", "muEdcaAifsn", "duration", "warmup", "drain", "interval", "size", "bgUpMbps",
-    "bgDownMbps", "staticArp", "run",
+    "bgDownMbps", "staticArp", "aggregation", "run",
     // results
     "assocTime", "pingsSent", "pingsReceived", "lossPct", "rttMin", "rttMean", "rttStd",
-    "rttP50", "rttP95", "rttP99", "rttMax", "bgUpRxMbps", "bgDownRxMbps", "ppduTotal",
+    "rttP50", "rttP95", "rttP99", "rttMax", "bgUpRxMbps", "bgDownRxMbps", "staDataTx",
+    "staDataAcked", "ppduTotal",
     "ppduDlMu", "ppduUlMu", "wallSeconds"};
 
 std::string
@@ -225,6 +229,10 @@ struct State
 
     uint64_t ppduTotal = 0;
     uint64_t ppduDlMu = 0;
+    // Data frames sent by clients (every attempt, retries included) and those
+    // acknowledged: 1 - acked/tx is the collision probability per attempt.
+    uint64_t staDataTx = 0;
+    uint64_t staDataAcked = 0;
     uint64_t ppduUlMu = 0;
 
     Ptr<PacketSink> upSink;               // on the AP
@@ -270,12 +278,23 @@ OnPingRtt(std::string context, uint16_t seq, Time rtt)
 }
 
 void
-OnPhyTx(std::string, WifiConstPsduMap, WifiTxVector txVector, double)
+OnPhyTx(std::string context, WifiConstPsduMap psdus, WifiTxVector txVector, double)
 {
     if (!InWindow()) return;
     g.ppduTotal++;
+    if (NodeIdFromContext(context) != g.apNode.Get(0)->GetId()) {
+        for (const auto& [staId, psdu] : psdus)
+            for (std::size_t i = 0; i < psdu->GetNMpdus(); ++i)
+                if (psdu->GetHeader(i).IsQosData()) g.staDataTx++;
+    }
     if (txVector.IsDlMu()) g.ppduDlMu++;
     if (txVector.IsUlMu()) g.ppduUlMu++;
+}
+
+void
+OnStaAcked(Ptr<const WifiMpdu> mpdu)
+{
+    if (InWindow() && mpdu->GetHeader().IsQosData()) g.staDataAcked++;
 }
 
 uint64_t
@@ -481,11 +500,13 @@ Report(double wallSeconds)
         << "," << (c.ofdma ? Num(c.muEdcaTimer, 3) : "") << ","
         << (c.ofdma && c.muEdcaTimer > 0 ? std::to_string(c.muEdcaAifsn) : "") << "," << Num(c.duration, 3) << "," << Num(c.warmup, 3) << "," << Num(c.drain, 3) << ","
         << Num(c.interval, 4) << "," << c.size << "," << Num(c.bgUpMbps, 3) << ","
-        << Num(c.bgDownMbps, 3) << "," << (c.staticArp ? "true" : "false") << "," << c.run << ","
+        << Num(c.bgDownMbps, 3) << "," << (c.staticArp ? "true" : "false") << ","
+        << (c.aggregation ? "true" : "false") << "," << c.run << ","
         << Num(g.assocTime, 4) << "," << g.pingsSent << "," << received << "," << Num(loss)
         << "," << Num(rttMin) << "," << Num(mean) << "," << Num(stdev) << "," << Num(p50) << ","
         << Num(p95) << "," << Num(p99) << "," << Num(rttMax) << "," << Num(upMbps) << ","
-        << Num(downMbps) << "," << g.ppduTotal << "," << g.ppduDlMu << "," << g.ppduUlMu << ","
+        << Num(downMbps) << "," << g.staDataTx << "," << g.staDataAcked << ","
+        << g.ppduTotal << "," << g.ppduDlMu << "," << g.ppduUlMu << ","
         << Num(wallSeconds, 1);
 
     std::ofstream out(c.output, std::ios::app);
@@ -534,8 +555,14 @@ main(int argc, char* argv[])
     cmd.AddValue("bgDownMbps", "UDP background load per client, AP to client (Mbit/s)",
                  c.bgDownMbps);
     cmd.AddValue("staticArp", "Pre-fill ARP caches (no ARP delay on first pings)", c.staticArp);
+    cmd.AddValue("aggregation",
+                 "Frame aggregation (A-MPDU, A-MSDU); false = one frame per transmission, "
+                 "as in Bianchi's DCF model",
+                 c.aggregation);
     cmd.AddValue("run", "RNG run number (independent replication)", c.run);
     cmd.AddValue("output", "CSV file to append the result row to", c.output);
+    cmd.AddValue("saveConfig", "Write every ns-3 attribute of this run to this file",
+                 c.saveConfig);
     cmd.Parse(argc, argv);
 
     if (std::string e = Validate(c); !e.empty()) {
@@ -632,6 +659,12 @@ main(int argc, char* argv[])
 
     // --- MAC.
     WifiMacHelper mac;
+    if (!c.aggregation) {
+        for (const std::string ac : {"BE", "BK", "VI", "VO"}) {
+            Config::SetDefault("ns3::WifiMac::" + ac + "_MaxAmpduSize", UintegerValue(0));
+            Config::SetDefault("ns3::WifiMac::" + ac + "_MaxAmsduSize", UintegerValue(0));
+        }
+    }
     const Ssid ssid("wifi-ping");
     mac.SetType("ns3::StaWifiMac",
                 "Ssid", SsidValue(ssid),
@@ -693,7 +726,20 @@ main(int argc, char* argv[])
                     MakeCallback(&OnAssoc));
     Config::Connect("/NodeList/*/DeviceList/*/$ns3::WifiNetDevice/Phy/PhyTxPsduBegin",
                     MakeCallback(&OnPhyTx));
+    Config::ConnectWithoutContext(
+        "/NodeList/*/DeviceList/*/$ns3::WifiNetDevice/Mac/$ns3::StaWifiMac/AckedMpdu",
+        MakeCallback(&OnStaAcked));
     Simulator::Schedule(Seconds(c.assocTimeout), &OnAssocTimeout);
+
+    if (!c.saveConfig.empty()) {
+        // Every attribute default and the attributes of every object, as plain text.
+        Config::SetDefault("ns3::ConfigStore::Filename", StringValue(c.saveConfig));
+        Config::SetDefault("ns3::ConfigStore::FileFormat", StringValue("RawText"));
+        Config::SetDefault("ns3::ConfigStore::Mode", StringValue("Save"));
+        ConfigStore store;
+        store.ConfigureDefaults();
+        store.ConfigureAttributes();
+    }
 
     Simulator::Run();
     Simulator::Destroy();

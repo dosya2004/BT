@@ -1,29 +1,32 @@
 /*
- * Wi-Fi 5 (802.11ac) vs Wi-Fi 6 (802.11ax) in a busy university library, ns-3.49.
+ * Wi-Fi 5 (802.11ac) vs Wi-Fi 6 (802.11ax) in a realistic high-density venue, ns-3.49.
  *
- * Building: one open floor (default 40 x 25 m): a reading hall with desks and,
- * at one end, book stacks (rows of 2 m tall shelves). Ceiling-mounted access
- * points (default 3 x 2 grid, 3 m high) share a small non-DFS 5 GHz channel
- * plan, so some of them are co-channel neighbours as in real dense deployments.
- * Each AP is wired to a gateway router; the gateway reaches an "internet"
- * server over a WAN link.
+ * Layouts (--layout):
+ *   library  reading hall with desks, book stacks (rows of 2 m shelves) at one end
+ *   office   open-plan office with a row of walled meeting rooms along one side
+ *   lecture  lecture hall with rows of seats
+ * Ceiling-mounted access points in a grid share a small non-DFS 5 GHz channel plan,
+ * so neighbouring APs may be on the same channel, as in real dense deployments.
+ * Each AP is wired to a gateway router; the gateway reaches an "internet" server
+ * over a WAN link.
  *
- * Radio: TGax enterprise path loss (IEEE 802.11-14/0980r16) with log-normal
- * shadowing; each shelf between a client and an AP adds wall-like loss. Every
- * client joins the AP it hears best. Multi-antenna APs and clients, SNR-based
- * rate adaptation, and for Wi-Fi 6 optionally OFDMA, BSS colouring with OBSS-PD
- * spatial reuse, and a share of Wi-Fi 5-only clients.
+ * Radio: a choice of indoor path-loss models (TGax enterprise, ITU-R P.1238,
+ * log-distance) with log-normal shadowing; walls and shelves between a device and
+ * an AP add loss. Every device joins the AP it hears best. Multi-antenna APs and
+ * devices, SNR-based rate adaptation, and for Wi-Fi 6 optionally OFDMA, BSS
+ * colouring with OBSS-PD spatial reuse, and a share of Wi-Fi 5-only devices.
  *
- * People: students sit at random desks (a few stand in the stacks); some carry
- * a second device. Each device runs one of: web browsing (3GPP HTTP model),
- * video streaming (TCP, segment by segment), a video call (UDP both ways),
- * a large download (TCP), or nothing. Dedicated probe devices ping the
- * gateway like a monitoring sensor.
+ * People sit at random seats; some carry a second device. Each device runs one of:
+ * web browsing (3GPP HTTP model), video streaming (TCP, segment by segment), a video
+ * call (UDP both ways), a large download (TCP), or nothing; the mix is set by
+ * --load (light, typical, heavy) or by the individual shares. Probe devices ping
+ * the gateway like a monitoring sensor.
  *
  * Measured over a window that starts after every device has associated and the
- * traffic has warmed up: ping RTT and loss, video-call one-way delay, jitter and
- * loss, web page load time, streaming and download throughput. One CSV row with
- * the configuration and the results is appended to --output.
+ * traffic has warmed up: ping RTT and loss; video-call one-way delay, jitter and
+ * loss; web page load time; streaming and download throughput; and the share of
+ * users whose application requirements were met. One CSV row with the configuration
+ * and the results is appended to --output; --saveConfig writes every ns-3 attribute.
  *
  * Exit codes: 0 ok, 2 invalid arguments / output file, 3 association timeout.
  */
@@ -31,6 +34,7 @@
 #include "sim-common.h"
 
 #include "ns3/applications-module.h"
+#include "ns3/config-store-module.h"
 #include "ns3/core-module.h"
 #include "ns3/internet-apps-module.h"
 #include "ns3/internet-module.h"
@@ -46,7 +50,6 @@
 #include <iostream>
 #include <map>
 #include <set>
-#include <unordered_map>
 
 using namespace ns3;
 using bt::Num;
@@ -56,26 +59,27 @@ namespace
 
 // ---------------------------------------------------------------- configuration
 
+// Values of -1 / 0 marked "layout default" are filled in from kLayouts.
 struct SimConfig
 {
     std::string standard = "ax";
 
-    // Building and people.
-    double roomX = 40.0;              // floor length (m); the stacks are at the far end
-    double roomY = 25.0;              // floor width (m)
-    double stacksShare = 0.35;        // share of the floor length taken by book stacks
-    double shelfSpacing = 2.0;        // distance between shelf rows (m)
-    double shelfHeight = 2.0;         // shelves block rays below this height (m)
-    double shelfLoss = 7.0;           // loss per shelf crossed (dB)
-    uint32_t apsX = 3;                // AP grid
-    uint32_t apsY = 2;
+    // Venue and people.
+    std::string layout = "library";   // library | office | lecture
+    double roomX = -1;                // floor length (m); layout default
+    double roomY = -1;                // floor width (m); layout default
+    uint32_t apsX = 0;                // AP grid; layout default
+    uint32_t apsY = 0;
     double apHeight = 3.0;            // ceiling mount (m)
-    uint32_t students = 80;
-    double devicesPerStudent = 1.5;   // e.g. 1.5 = half the students also use a phone
-    double stacksStudentShare = 0.1;  // students standing in the stacks
+    uint32_t people = 0;              // layout default
+    double devicesPerPerson = -1;     // layout default; 1.5 = half also use a phone
+    double zoneShare = -1;            // people in the second zone (stacks / meeting rooms)
+    double wallLoss = 7.0;            // dB per wall (TGax)
+    double shelfLoss = 7.0;           // dB per shelf row
     uint32_t probes = 0;              // ping probes; 0 = 2 per AP
 
     // Radio.
+    std::string propagation = "tgax"; // tgax | itu1238 | logdistance
     uint32_t width = 40;              // channel width (MHz)
     uint32_t channels = 4;            // distinct channels in the plan (non-DFS)
     double apTxPower = 14.0;          // dBm
@@ -88,18 +92,22 @@ struct SimConfig
     double shadowing = 5.0;           // log-normal shadowing std dev (dB), 0 = off
 
     // Wi-Fi 6 only.
-    bool ofdma = true;
+    // OFDMA is off by default: ns-3's round-robin OFDMA scheduler (a reference
+    // implementation) collapses with tens of clients per AP (see README), which
+    // would measure ns-3's scheduler rather than Wi-Fi 6. --ofdma=true to study it.
+    bool ofdma = false;
     uint32_t muStas = 4;
     bool ulOfdma = true;
     double muEdcaTimer = 0.0;         // ms, 0 = off
     double obssPd = -72.0;            // dBm, -82..-62; 0 = no BSS colouring / spatial reuse
     double wifi5ClientShare = 0.0;    // share of devices that only support Wi-Fi 5
 
-    // Traffic.
-    double webShare = 0.40;
-    double streamShare = 0.20;
-    double callShare = 0.10;
-    double bulkShare = 0.05;          // the rest is idle
+    // Traffic: --load sets the shares that are not given explicitly (-1).
+    std::string load = "typical";     // light | typical | heavy
+    double webShare = -1;
+    double streamShare = -1;
+    double callShare = -1;
+    double bulkShare = -1;            // the rest is idle
     double streamMbps = 5.0;          // average video bitrate
     double callMbps = 1.5;            // per direction
     double pingInterval = 0.1;        // s
@@ -107,19 +115,58 @@ struct SimConfig
     std::string pingTarget = "gateway"; // gateway | server
     double wanDelay = 5.0;            // one-way gateway <-> server (ms)
 
+    // Application requirements (a user is "satisfied" if all are met).
+    double callMaxLoss = 1.0;         // %
+    double callMaxDelay = 150.0;      // ms, p95 one-way (ITU-T G.114)
+    double callMaxJitter = 30.0;      // ms
+    double streamMinPct = 95.0;       // % of the video data delivered
+    double webMaxLoad = 3.0;          // s per page
+
     // Timing.
     double warmup = 5.0;              // traffic before measuring (s)
     double duration = 30.0;           // measurement window (s)
     double drain = 1.0;               // after the window (s)
     double assocTimeout = 120.0;      // s
     uint32_t run = 1;
-    std::string output = "library.csv";
+    std::string output = "venue.csv";
+    std::string saveConfig;           // write all ns-3 attributes to this file
 
     // Resolved by Validate().
     bool isAx = true;
     uint32_t giNs = 800;
     uint32_t mcsValue = 7;
     uint32_t numDevices = 0;
+};
+
+struct LayoutDefaults
+{
+    double roomX, roomY;
+    uint32_t apsX, apsY, people;
+    double devicesPerPerson, zoneShare;
+};
+
+const std::map<std::string, LayoutDefaults> kLayouts = {
+    // 1000 m2 library floor, 80 students (exam season), laptops and some phones.
+    {"library", {40, 25, 3, 2, 80, 1.5, 0.10}},
+    // 1000 m2 open-plan office (~12 m2 per person), everyone with laptop and phone;
+    // 30% of people in the meeting rooms.
+    {"office", {40, 25, 3, 2, 70, 2.0, 0.30}},
+    // 450 m2 lecture hall, 120 students in rows.
+    {"lecture", {25, 18, 2, 2, 120, 1.5, 0.0}},
+};
+
+struct LoadMix
+{
+    double web, stream, call, bulk;
+};
+
+const std::map<std::string, LoadMix> kLoads = {
+    // Reading and writing: some browsing, little video.
+    {"light", {0.35, 0.05, 0.02, 0.02}},
+    // A normal busy day.
+    {"typical", {0.40, 0.20, 0.10, 0.05}},
+    // Online lectures and group calls, exam-week downloads.
+    {"heavy", {0.30, 0.35, 0.20, 0.10}},
 };
 
 const std::map<uint32_t, std::vector<uint16_t>> kChannelPlan = {
@@ -140,23 +187,31 @@ Validate(SimConfig& c)
     if (c.standard != "ac" && c.standard != "ax") return "--standard must be ac or ax";
     c.isAx = c.standard == "ax";
 
-    if (c.roomX < 5 || c.roomY < 5) return "--roomX and --roomY must be >= 5 m";
-    if (c.stacksShare < 0 || c.stacksShare > 0.8) return "--stacksShare must be 0..0.8";
-    if (c.shelfSpacing < 1) return "--shelfSpacing must be >= 1 m";
-    if (c.shelfLoss < 0) return "--shelfLoss must be >= 0";
-    if (c.apsX == 0 || c.apsY == 0 || c.apsX * c.apsY > 60) return "--apsX x --apsY must be 1..60";
+    auto lay = kLayouts.find(c.layout);
+    if (lay == kLayouts.end()) return "--layout must be library, office or lecture";
+    const LayoutDefaults& d = lay->second;
+    if (c.roomX < 0) c.roomX = d.roomX;
+    if (c.roomY < 0) c.roomY = d.roomY;
+    if (c.apsX == 0) c.apsX = d.apsX;
+    if (c.apsY == 0) c.apsY = d.apsY;
+    if (c.people == 0) c.people = d.people;
+    if (c.devicesPerPerson < 0) c.devicesPerPerson = d.devicesPerPerson;
+    if (c.zoneShare < 0) c.zoneShare = d.zoneShare;
+    if (c.roomX < 10 || c.roomY < 10) return "--roomX and --roomY must be >= 10 m";
+    if (c.apsX * c.apsY > 60) return "--apsX x --apsY must be at most 60";
     if (c.apHeight <= 1) return "--apHeight must be > 1 m";
-    if (c.students == 0) return "--students must be > 0";
-    if (c.devicesPerStudent < 1 || c.devicesPerStudent > 3)
-        return "--devicesPerStudent must be 1..3";
-    if (c.stacksStudentShare < 0 || c.stacksStudentShare > 1)
-        return "--stacksStudentShare must be 0..1";
-    if (c.stacksStudentShare > 0 && c.stacksShare == 0)
-        return "--stacksStudentShare needs --stacksShare > 0";
+    if (c.devicesPerPerson < 1 || c.devicesPerPerson > 3)
+        return "--devicesPerPerson must be 1..3";
+    if (c.zoneShare < 0 || c.zoneShare > 1) return "--zoneShare must be 0..1";
+    if (c.layout == "lecture" && c.zoneShare > 0)
+        return "--zoneShare: the lecture layout has no second zone";
+    if (c.wallLoss < 0 || c.shelfLoss < 0) return "--wallLoss and --shelfLoss must be >= 0";
     if (c.probes == 0) c.probes = 2 * c.apsX * c.apsY;
-    c.numDevices = static_cast<uint32_t>(std::lround(c.students * c.devicesPerStudent));
+    c.numDevices = static_cast<uint32_t>(std::lround(c.people * c.devicesPerPerson));
     if (c.numDevices + c.probes > 250 * c.apsX * c.apsY) return "too many devices per AP";
 
+    if (c.propagation != "tgax" && c.propagation != "itu1238" && c.propagation != "logdistance")
+        return "--propagation must be tgax, itu1238 or logdistance";
     auto plan = kChannelPlan.find(c.width);
     if (plan == kChannelPlan.end()) return "--width must be 20, 40, 80 or 160";
     if (c.channels == 0 || c.channels > plan->second.size()) {
@@ -214,11 +269,18 @@ Validate(SimConfig& c)
             return "--wifi5ClientShare must be 0..1";
     }
 
-    for (double s : {c.webShare, c.streamShare, c.callShare, c.bulkShare})
-        if (s < 0) return "traffic shares must be >= 0";
+    auto mix = kLoads.find(c.load);
+    if (mix == kLoads.end()) return "--load must be light, typical or heavy";
+    if (c.webShare < 0) c.webShare = mix->second.web;
+    if (c.streamShare < 0) c.streamShare = mix->second.stream;
+    if (c.callShare < 0) c.callShare = mix->second.call;
+    if (c.bulkShare < 0) c.bulkShare = mix->second.bulk;
     if (c.webShare + c.streamShare + c.callShare + c.bulkShare > 1.0 + 1e-9)
         return "--webShare + --streamShare + --callShare + --bulkShare must be <= 1";
     if (c.streamMbps <= 0 || c.callMbps <= 0) return "--streamMbps and --callMbps must be > 0";
+    if (c.callMaxLoss < 0 || c.callMaxDelay <= 0 || c.callMaxJitter <= 0 ||
+        c.streamMinPct < 0 || c.streamMinPct > 100 || c.webMaxLoad <= 0)
+        return "invalid application requirement";
     if (c.pingInterval <= 0) return "--pingInterval must be > 0";
     if (c.pingSize < 16) return "--pingSize must be >= 16";
     if ((c.warmup + c.duration + c.drain + 1) / c.pingInterval > 65000)
@@ -237,25 +299,26 @@ Validate(SimConfig& c)
 
 const std::vector<std::string> kCsvColumns = {
     // configuration (everything before "run")
-    "standard", "roomX", "roomY", "stacksShare", "shelfLoss", "apsX", "apsY", "students",
-    "devices", "probes", "width", "channels", "apTxPower", "staTxPower", "apAntennas",
-    "staAntennas", "rateControl", "mcs", "gi", "shadowing", "ofdma", "muStas", "ulOfdma",
-    "muEdcaTimer", "obssPd", "wifi5ClientShare", "webShare", "streamShare", "callShare",
-    "bulkShare", "streamMbps", "callMbps", "pingInterval", "pingSize", "pingTarget",
-    "wanDelay", "warmup", "duration", "drain", "run",
+    "standard", "layout", "load", "roomX", "roomY", "apsX", "apsY", "people", "devices",
+    "probes", "zoneShare", "wallLoss", "shelfLoss", "propagation", "width", "channels",
+    "apTxPower", "staTxPower", "apAntennas", "staAntennas", "rateControl", "mcs", "gi",
+    "shadowing", "ofdma", "muStas", "ulOfdma", "muEdcaTimer", "obssPd", "wifi5ClientShare",
+    "webShare", "streamShare", "callShare", "bulkShare", "streamMbps", "callMbps",
+    "pingInterval", "pingSize", "pingTarget", "wanDelay", "warmup", "duration", "drain", "run",
     // results
     "assocTime", "nWeb", "nStream", "nCall", "nBulk", "nIdle", "coChannelAps",
+    "usersRated", "usersOkPct", "callOkPct", "streamOkPct", "webOkPct",
     "pingsSent", "pingsReceived", "pingLossPct", "pingP50", "pingP95", "pingP99", "pingMean",
-    "pingMax", "callPktsSent", "callLossPct", "callLatePct", "callDelayP50", "callDelayP95",
-    "callDelayP99", "callJitter", "webPages", "webLoadMean", "webLoadP50", "webLoadP95",
-    "streamDemandMbps", "streamRxMbps", "streamPct", "bulkRxMbps", "ppduTotal", "ppduDlMu",
-    "ppduUlMu", "wallSeconds"};
+    "pingMax", "pingStd", "pingCv", "callPktsSent", "callLossPct", "callLatePct",
+    "callDelayP50", "callDelayP95", "callDelayP99", "callJitter", "webPages", "webLoadMean",
+    "webLoadP50", "webLoadP95", "streamDemandMbps", "streamRxMbps", "streamPct", "bulkRxMbps",
+    "ppduTotal", "ppduDlMu", "ppduUlMu", "wallSeconds"};
 
 // ------------------------------------------------------------- propagation model
 
 // Deterministic standard normal value for an unordered pair of nodes, so that the
 // same link has the same shadowing in every simulation with the same run number
-// (Wi-Fi 5 and Wi-Fi 6 runs see the same room), independent of event order.
+// (Wi-Fi 5 and Wi-Fi 6 runs see the same venue), independent of event order.
 double
 PairNormal(uint32_t a, uint32_t b, uint32_t run)
 {
@@ -273,45 +336,46 @@ PairNormal(uint32_t a, uint32_t b, uint32_t run)
     return std::sqrt(-2.0 * std::log(u1)) * std::cos(2.0 * M_PI * u2);
 }
 
-struct Segment
+// A vertical obstacle (wall or shelf row) standing on the floor.
+struct Obstacle
 {
     double x0, y0, x1, y1;
+    double height; // blocks rays below this height (m)
+    double loss;   // dB when crossed
 };
 
-// TGax enterprise (scenario 2) path loss, IEEE 802.11-14/0980r16:
-//   PL(d) = 40.05 + 20 log10(fc/2.4) + 20 log10(min(d, 10))
-//           + (d > 10) * 35 log10(d / 10) + 7 * W           (d in m, fc in GHz)
-// with W the number of walls crossed; here each shelf row between the two ends
-// (below shelf height) counts as one, with --shelfLoss dB. Plus log-normal
-// shadowing per link.
-class LibraryLossModel : public PropagationLossModel
+// Indoor path loss plus obstacles plus log-normal shadowing per link.
+//   tgax:        IEEE 802.11ax enterprise scenario (IEEE 802.11-14/0980r16)
+//                PL = 40.05 + 20 log10(fc/2.4) + 20 log10(min(d,10)) + [d>10] 35 log10(d/10)
+//   itu1238:     ITU-R P.1238 indoor office, PL = 20 log10(f_MHz) + N log10(d) - 28, N = 31
+//   logdistance: log-distance, exponent 3 from free-space loss at 1 m
+// d in m (at least 1 m), fc in GHz. Each obstacle crossed below its height adds its loss.
+class VenueLossModel : public PropagationLossModel
 {
   public:
     static TypeId GetTypeId()
     {
-        static TypeId tid = TypeId("ns3::BtLibraryLossModel")
+        static TypeId tid = TypeId("ns3::BtVenueLossModel")
                                 .SetParent<PropagationLossModel>()
                                 .SetGroupName("Propagation")
-                                .AddConstructor<LibraryLossModel>();
+                                .AddConstructor<VenueLossModel>();
         return tid;
     }
 
-    void Configure(double fcGhz, double sigmaDb, double shelfLossDb, double shelfHeight,
-                   std::vector<Segment> shelves, uint32_t run)
+    void Configure(const std::string& model, double fcGhz, double sigmaDb,
+                   std::vector<Obstacle> obstacles, uint32_t run)
     {
-        m_fcTerm = 20.0 * std::log10(fcGhz / 2.4);
+        m_model = model;
+        m_fcGhz = fcGhz;
         m_sigma = sigmaDb;
-        m_shelfLoss = shelfLossDb;
-        m_shelfHeight = shelfHeight;
-        m_shelves = std::move(shelves);
+        m_obstacles = std::move(obstacles);
         m_run = run;
     }
 
-    uint32_t ShelvesCrossed(const Vector& a, const Vector& b) const
+    double ObstacleLoss(const Vector& a, const Vector& b) const
     {
-        uint32_t n = 0;
-        for (const auto& s : m_shelves) {
-            // 2D segment intersection a-b with the shelf line.
+        double loss = 0;
+        for (const auto& s : m_obstacles) {
             const double dx = b.x - a.x, dy = b.y - a.y;
             const double ex = s.x1 - s.x0, ey = s.y1 - s.y0;
             const double den = dx * ey - dy * ex;
@@ -319,20 +383,28 @@ class LibraryLossModel : public PropagationLossModel
             const double t = ((s.x0 - a.x) * ey - (s.y0 - a.y) * ex) / den;
             const double u = ((s.x0 - a.x) * dy - (s.y0 - a.y) * dx) / den;
             if (t <= 0 || t >= 1 || u < 0 || u > 1) continue;
-            const double z = a.z + t * (b.z - a.z); // ray height at the shelf
-            if (z < m_shelfHeight) n++;
+            if (a.z + t * (b.z - a.z) < s.height) loss += s.loss; // ray height at the obstacle
         }
-        return n;
+        return loss;
+    }
+
+    double DistanceLossDb(double d) const
+    {
+        d = std::max(1.0, d);
+        if (m_model == "tgax") {
+            double pl = 40.05 + 20.0 * std::log10(m_fcGhz / 2.4) + 20.0 * std::log10(std::min(d, 10.0));
+            if (d > 10.0) pl += 35.0 * std::log10(d / 10.0);
+            return pl;
+        }
+        if (m_model == "itu1238") return 20.0 * std::log10(m_fcGhz * 1000.0) + 31.0 * std::log10(d) - 28.0;
+        // logdistance: free space at 1 m, then exponent 3
+        return 20.0 * std::log10(4.0 * M_PI * m_fcGhz * 1e9 / 299792458.0) + 30.0 * std::log10(d);
     }
 
     double PathLossDb(Ptr<MobilityModel> a, Ptr<MobilityModel> b) const
     {
         const Vector pa = a->GetPosition(), pb = b->GetPosition();
-        const double d = std::max(1.0, CalculateDistance(pa, pb));
-        const double dBp = 10.0;
-        double pl = 40.05 + m_fcTerm + 20.0 * std::log10(std::min(d, dBp));
-        if (d > dBp) pl += 35.0 * std::log10(d / dBp);
-        pl += m_shelfLoss * ShelvesCrossed(pa, pb);
+        double pl = DistanceLossDb(CalculateDistance(pa, pb)) + ObstacleLoss(pa, pb);
         if (m_sigma > 0) {
             const auto key = std::make_pair(a.operator->(), b.operator->());
             auto it = m_cache.find(key);
@@ -340,9 +412,8 @@ class LibraryLossModel : public PropagationLossModel
             if (it != m_cache.end()) {
                 shadow = it->second;
             } else {
-                const uint32_t ida = a->GetObject<Node>()->GetId();
-                const uint32_t idb = b->GetObject<Node>()->GetId();
-                shadow = m_sigma * PairNormal(ida, idb, m_run);
+                shadow = m_sigma * PairNormal(a->GetObject<Node>()->GetId(),
+                                              b->GetObject<Node>()->GetId(), m_run);
                 m_cache[key] = shadow;
                 m_cache[std::make_pair(key.second, key.first)] = shadow;
             }
@@ -360,11 +431,10 @@ class LibraryLossModel : public PropagationLossModel
 
     int64_t DoAssignStreams(int64_t) override { return 0; }
 
-    double m_fcTerm = 0;
+    std::string m_model = "tgax";
+    double m_fcGhz = 5.5;
     double m_sigma = 0;
-    double m_shelfLoss = 0;
-    double m_shelfHeight = 0;
-    std::vector<Segment> m_shelves;
+    std::vector<Obstacle> m_obstacles;
     uint32_t m_run = 1;
     mutable std::map<std::pair<const MobilityModel*, const MobilityModel*>, double> m_cache;
 };
@@ -387,11 +457,20 @@ struct Device
     uint32_t ap = 0;
     bool wifi5Only = false;
     Vector pos;
+    // Per-device measurements in the window.
+    std::vector<uint32_t> callFlows;
+    std::vector<double> pageLoads;  // s
+    Ptr<PacketSink> sink;           // stream / bulk receiver
+    uint64_t rxAtStart = 0, rxInWindow = 0, rxAtEnd = 0; // rxAtEnd: after the drain
+    uint64_t streamTx = 0, streamTxAtWindowEnd = 0;       // bytes the video server sent
 };
 
 struct CallFlow
 {
     std::set<uint32_t> counted; // sequence numbers sent in the window
+    uint64_t sent = 0;
+    std::vector<double> delays; // ms
+    std::vector<double> ipdv;   // ms
     double lastDelay = -1;
 };
 
@@ -405,6 +484,7 @@ struct State
     Ipv4Address gatewayAddr, serverAddr;
     Ptr<UniformRandomVariable> jitter;
     uint32_t coChannelAps = 0;
+    std::map<const ThreeGppHttpClient*, uint32_t> webClientDev;
 
     std::set<uint32_t> associated;
     bool started = false;
@@ -416,15 +496,7 @@ struct State
     std::vector<double> rtts;
 
     std::vector<CallFlow> calls;
-    uint64_t callSent = 0;
     uint64_t callLate = 0;
-    std::vector<double> callDelays;
-    std::vector<double> callIpdv;
-
-    std::vector<double> pageLoads;
-
-    std::vector<Ptr<PacketSink>> streamSinks, bulkSinks;
-    uint64_t streamRxStart = 0, bulkRxStart = 0, streamRxWindow = 0, bulkRxWindow = 0;
 
     uint64_t ppduTotal = 0, ppduDlMu = 0, ppduUlMu = 0;
 };
@@ -461,7 +533,7 @@ OnCallTx(uint32_t flow, Ptr<const Packet>, const Address&, const Address&,
 {
     if (!InWindow()) return;
     g.calls[flow].counted.insert(h.GetSeq());
-    g.callSent++;
+    g.calls[flow].sent++;
 }
 
 void
@@ -471,16 +543,24 @@ OnCallRx(uint32_t flow, Ptr<const Packet>, const Address&, const Address&,
     CallFlow& f = g.calls[flow];
     if (!f.counted.count(h.GetSeq())) return;
     const double delay = (Simulator::Now() - h.GetTs()).GetNanoSeconds() / 1e6;
-    g.callDelays.push_back(delay);
-    if (delay > 150.0) g.callLate++; // ITU-T G.114 one-way limit for interactive use
-    if (f.lastDelay >= 0) g.callIpdv.push_back(std::abs(delay - f.lastDelay));
+    f.delays.push_back(delay);
+    if (delay > g.cfg.callMaxDelay) g.callLate++;
+    if (f.lastDelay >= 0) f.ipdv.push_back(std::abs(delay - f.lastDelay));
     f.lastDelay = delay;
 }
 
 void
-OnPage(Ptr<const ThreeGppHttpClient>, const Time& loadTime, uint32_t, uint32_t)
+OnStreamTx(uint32_t dev, Ptr<const Packet> p)
 {
-    if (InWindow()) g.pageLoads.push_back(loadTime.GetNanoSeconds() / 1e6);
+    g.devs[dev].streamTx += p->GetSize();
+}
+
+void
+OnPage(Ptr<const ThreeGppHttpClient> client, const Time& loadTime, uint32_t, uint32_t)
+{
+    if (!InWindow()) return;
+    auto it = g.webClientDev.find(PeekPointer(client));
+    if (it != g.webClientDev.end()) g.devs[it->second].pageLoads.push_back(loadTime.GetSeconds());
 }
 
 void
@@ -492,26 +572,40 @@ OnPhyTx(std::string, WifiConstPsduMap, WifiTxVector txVector, double)
     if (txVector.IsUlMu()) g.ppduUlMu++;
 }
 
-uint64_t
-TotalRx(const std::vector<Ptr<PacketSink>>& sinks)
-{
-    uint64_t t = 0;
-    for (const auto& s : sinks) t += s->GetTotalRx();
-    return t;
-}
-
 void
 OnWindowStart()
 {
-    g.streamRxStart = TotalRx(g.streamSinks);
-    g.bulkRxStart = TotalRx(g.bulkSinks);
+    for (auto& d : g.devs)
+        if (d.sink) d.rxAtStart = d.sink->GetTotalRx();
 }
 
 void
 OnWindowEnd()
 {
-    g.streamRxWindow = TotalRx(g.streamSinks) - g.streamRxStart;
-    g.bulkRxWindow = TotalRx(g.bulkSinks) - g.bulkRxStart;
+    for (auto& d : g.devs) {
+        if (d.sink) d.rxInWindow = d.sink->GetTotalRx() - d.rxAtStart;
+        d.streamTxAtWindowEnd = d.streamTx;
+    }
+}
+
+void
+OnDrainEnd()
+{
+    for (auto& d : g.devs)
+        if (d.sink) d.rxAtEnd = d.sink->GetTotalRx();
+}
+
+// Video data a stream had to deliver: what was outstanding at the window start
+// plus what the server sent during the window; and how much of it arrived by the
+// end of the drain. TCP delivers in order, so the bytes received up to then that
+// were sent before the window ended are min(received, sent by the window end).
+std::pair<uint64_t, uint64_t>
+StreamDue(const Device& d)
+{
+    if (d.streamTxAtWindowEnd <= d.rxAtStart) return {0, 0};
+    const uint64_t due = d.streamTxAtWindowEnd - d.rxAtStart;
+    const uint64_t got = std::min(d.rxAtEnd, d.streamTxAtWindowEnd) - d.rxAtStart;
+    return {due, got};
 }
 
 // ------------------------------------------------------------------ traffic
@@ -522,6 +616,15 @@ StartApp(ApplicationContainer apps, double maxDelay, double stopAt)
     const double now = Simulator::Now().GetSeconds();
     apps.Start(Seconds(g.jitter->GetValue(0.0, maxDelay)));
     apps.Stop(Seconds(stopAt - now));
+}
+
+Ptr<PacketSink>
+InstallTcpSink(Ptr<Node> node, uint16_t port)
+{
+    PacketSinkHelper sink("ns3::TcpSocketFactory", InetSocketAddress(Ipv4Address::GetAny(), port));
+    ApplicationContainer s = sink.Install(node);
+    s.Start(Seconds(0));
+    return DynamicCast<PacketSink>(s.Get(0));
 }
 
 void
@@ -536,16 +639,18 @@ InstallTraffic(double stopAt)
     // Web: 3GPP HTTP model (TR 25.892 / IEEE 802.16m EMD): pages with a main
     // object and embedded objects, exponential reading time (mean 30 s).
     ThreeGppHttpServerHelper httpServer(InetSocketAddress(Ipv4Address::GetAny(), httpPort));
-    ApplicationContainer srv = httpServer.Install(server);
-    srv.Start(Seconds(0));
+    httpServer.Install(server).Start(Seconds(0));
 
     for (uint32_t i = 0; i < g.devs.size(); ++i) {
+        Device& d = g.devs[i];
         Ptr<Node> dev = g.devNodes.Get(i);
         const Ipv4Address addr = g.devAddr[i];
-        switch (g.devs[i].profile) {
+        switch (d.profile) {
         case Profile::Web: {
             ThreeGppHttpClientHelper client(InetSocketAddress(g.serverAddr, httpPort));
-            StartApp(client.Install(dev), 5.0, stopAt);
+            ApplicationContainer a = client.Install(dev);
+            g.webClientDev[DynamicCast<ThreeGppHttpClient>(a.Get(0)).operator->()] = i;
+            StartApp(a, 5.0, stopAt);
             break;
         }
         case Profile::Stream: {
@@ -553,18 +658,16 @@ InstallTraffic(double stopAt)
             // time as fast as the network allows, then wait. Modelled as TCP on/off:
             // bursts at 4x the video bitrate for 1 s of every 4 s.
             const uint16_t port = nextPort++;
-            PacketSinkHelper sink("ns3::TcpSocketFactory",
-                                  InetSocketAddress(Ipv4Address::GetAny(), port));
-            ApplicationContainer s = sink.Install(dev);
-            s.Start(Seconds(0));
-            g.streamSinks.push_back(DynamicCast<PacketSink>(s.Get(0)));
+            d.sink = InstallTcpSink(dev, port);
             OnOffHelper onoff("ns3::TcpSocketFactory", InetSocketAddress(addr, port));
             onoff.SetAttribute("DataRate",
                                DataRateValue(DataRate(static_cast<uint64_t>(4 * c.streamMbps * 1e6))));
             onoff.SetAttribute("PacketSize", UintegerValue(1448));
             onoff.SetAttribute("OnTime", StringValue("ns3::ConstantRandomVariable[Constant=1.0]"));
             onoff.SetAttribute("OffTime", StringValue("ns3::ConstantRandomVariable[Constant=3.0]"));
-            StartApp(onoff.Install(server), 4.0, stopAt);
+            ApplicationContainer a = onoff.Install(server);
+            a.Get(0)->TraceConnectWithoutContext("Tx", MakeBoundCallback(&OnStreamTx, i));
+            StartApp(a, 4.0, stopAt);
             break;
         }
         case Profile::Call: {
@@ -575,6 +678,7 @@ InstallTraffic(double stopAt)
                 const uint16_t port = nextPort++;
                 const uint32_t flow = g.calls.size();
                 g.calls.emplace_back();
+                d.callFlows.push_back(flow);
                 PacketSinkHelper sink("ns3::UdpSocketFactory",
                                       InetSocketAddress(Ipv4Address::GetAny(), port));
                 sink.SetAttribute("EnableSeqTsSizeHeader", BooleanValue(true));
@@ -597,11 +701,7 @@ InstallTraffic(double stopAt)
             // A large download (course videos, software, cloud sync): one TCP flow
             // as fast as it can go.
             const uint16_t port = nextPort++;
-            PacketSinkHelper sink("ns3::TcpSocketFactory",
-                                  InetSocketAddress(Ipv4Address::GetAny(), port));
-            ApplicationContainer s = sink.Install(dev);
-            s.Start(Seconds(0));
-            g.bulkSinks.push_back(DynamicCast<PacketSink>(s.Get(0)));
+            d.sink = InstallTcpSink(dev, port);
             BulkSendHelper bulk("ns3::TcpSocketFactory", InetSocketAddress(addr, port));
             bulk.SetAttribute("MaxBytes", UintegerValue(0));
             StartApp(bulk.Install(server), 2.0, stopAt);
@@ -643,6 +743,7 @@ OnAllAssociated()
     InstallTraffic(stopAt);
     Simulator::Schedule(Seconds(g.windowStart - now), &OnWindowStart);
     Simulator::Schedule(Seconds(g.windowEnd - now), &OnWindowEnd);
+    Simulator::Schedule(Seconds(stopAt - now) - NanoSeconds(1), &OnDrainEnd);
     Simulator::Stop(Seconds(stopAt - now));
 }
 
@@ -673,53 +774,113 @@ void
 Report(double wallSeconds)
 {
     const SimConfig& c = g.cfg;
+    const double nan = std::numeric_limits<double>::quiet_NaN();
     std::map<Profile, uint32_t> counts;
     for (const auto& d : g.devs) counts[d.profile]++;
 
-    std::vector<double> rtts = g.rtts, delays = g.callDelays, pages = g.pageLoads;
+    // Pooled samples.
+    std::vector<double> rtts = g.rtts, delays, ipdv, pages;
+    uint64_t callSent = 0;
+    for (const auto& f : g.calls) {
+        callSent += f.sent;
+        delays.insert(delays.end(), f.delays.begin(), f.delays.end());
+        ipdv.insert(ipdv.end(), f.ipdv.begin(), f.ipdv.end());
+    }
+    uint64_t streamDue = 0, streamGot = 0, streamRx = 0, bulkRx = 0;
+    for (const auto& d : g.devs) {
+        pages.insert(pages.end(), d.pageLoads.begin(), d.pageLoads.end());
+        if (d.profile == Profile::Stream) {
+            const auto [due, got] = StreamDue(d);
+            streamDue += due;
+            streamGot += got;
+            streamRx += d.rxInWindow;
+        }
+        if (d.profile == Profile::Bulk) bulkRx += d.rxInWindow;
+    }
+    for (double& p : pages) p *= 1000.0; // ms
     std::sort(rtts.begin(), rtts.end());
     std::sort(delays.begin(), delays.end());
     std::sort(pages.begin(), pages.end());
-    const double nan = std::numeric_limits<double>::quiet_NaN();
+
+    // Per-user requirements.
+    uint32_t callOk = 0, callN = 0, streamOk = 0, streamN = 0, webOk = 0, webN = 0;
+    for (const auto& d : g.devs) {
+        if (d.profile == Profile::Call) {
+            bool ok = true, any = false;
+            for (uint32_t fi : d.callFlows) {
+                const CallFlow& f = g.calls[fi];
+                if (f.sent == 0) continue;
+                any = true;
+                std::vector<double> dl = f.delays;
+                std::sort(dl.begin(), dl.end());
+                const double loss = 100.0 * (f.sent - dl.size()) / static_cast<double>(f.sent);
+                const double p95 = dl.empty() ? 1e9 : bt::Percentile(dl, 95);
+                const double jit = f.ipdv.empty() ? 0.0 : bt::Mean(f.ipdv);
+                ok = ok && loss <= c.callMaxLoss && p95 <= c.callMaxDelay &&
+                     jit <= c.callMaxJitter;
+            }
+            if (any) {
+                callN++;
+                callOk += ok;
+            }
+        } else if (d.profile == Profile::Stream && StreamDue(d).first > 0) {
+            const auto [due, got] = StreamDue(d);
+            streamN++;
+            streamOk += 100.0 * got / static_cast<double>(due) >= c.streamMinPct;
+        } else if (d.profile == Profile::Web && !d.pageLoads.empty()) {
+            webN++;
+            webOk += *std::max_element(d.pageLoads.begin(), d.pageLoads.end()) <= c.webMaxLoad;
+        }
+    }
+    auto pct = [nan](uint32_t ok, uint32_t n) { return n ? 100.0 * ok / n : nan; };
+    const double usersOk = pct(callOk + streamOk + webOk, callN + streamN + webN);
+
     const double pingLoss =
         g.pingsSent ? 100.0 * (g.pingsSent - rtts.size()) / static_cast<double>(g.pingsSent) : nan;
+    const double pingMean = bt::Mean(rtts), pingStd = bt::StdDev(rtts);
     const double callLoss =
-        g.callSent ? 100.0 * (g.callSent - delays.size()) / static_cast<double>(g.callSent) : nan;
-    const double callLate = g.callSent ? 100.0 * g.callLate / static_cast<double>(g.callSent) : nan;
+        callSent ? 100.0 * (callSent - delays.size()) / static_cast<double>(callSent) : nan;
+    const double callLate = callSent ? 100.0 * g.callLate / static_cast<double>(callSent) : nan;
     const double streamDemand = counts[Profile::Stream] * c.streamMbps;
-    const double streamRx = g.streamRxWindow * 8.0 / c.duration / 1e6;
-    const double bulkRx = counts[Profile::Bulk] ? g.bulkRxWindow * 8.0 / c.duration / 1e6 : nan;
+    const double streamRxMbps = streamRx * 8.0 / c.duration / 1e6;
+    const double streamPct = streamDue ? 100.0 * streamGot / static_cast<double>(streamDue) : nan;
+    const double bulkMbps = counts[Profile::Bulk] ? bulkRx * 8.0 / c.duration / 1e6 : nan;
 
-    std::cout << std::fixed << std::setprecision(2) << "\nPing (" << counts[Profile::Probe]
-              << " probes -> " << c.pingTarget << "): " << g.pingsSent << " sent, loss "
-              << Num(pingLoss, 2) << " %, RTT ms p50 " << Num(bt::Percentile(rtts, 50), 2)
-              << " p95 " << Num(bt::Percentile(rtts, 95), 2) << " p99 "
-              << Num(bt::Percentile(rtts, 99), 2) << "\n"
+    std::cout << std::fixed << std::setprecision(2) << "\nUsers whose needs were met: "
+              << Num(usersOk, 1) << " % (calls " << Num(pct(callOk, callN), 1) << " %, streaming "
+              << Num(pct(streamOk, streamN), 1) << " %, web " << Num(pct(webOk, webN), 1)
+              << " %)\n"
+              << "Ping (" << counts[Profile::Probe] << " probes -> " << c.pingTarget
+              << "): " << g.pingsSent << " sent, loss " << Num(pingLoss, 2) << " %, RTT ms p50 "
+              << Num(bt::Percentile(rtts, 50), 2) << " p95 " << Num(bt::Percentile(rtts, 95), 2)
+              << " p99 " << Num(bt::Percentile(rtts, 99), 2) << ", CV "
+              << Num(pingMean > 0 ? 100.0 * pingStd / pingMean : nan, 1) << " %\n"
               << "Video calls (" << counts[Profile::Call] << "): loss " << Num(callLoss, 2)
-              << " %, late (>150 ms) " << Num(callLate, 2) << " %, one-way delay ms p50 "
+              << " %, late " << Num(callLate, 2) << " %, one-way delay ms p50 "
               << Num(bt::Percentile(delays, 50), 2) << " p95 " << Num(bt::Percentile(delays, 95), 2)
               << " p99 " << Num(bt::Percentile(delays, 99), 2) << ", jitter "
-              << Num(bt::Mean(g.callIpdv), 2) << " ms\n"
+              << Num(bt::Mean(ipdv), 2) << " ms\n"
               << "Web (" << counts[Profile::Web] << "): " << pages.size()
               << " pages, load time ms p50 " << Num(bt::Percentile(pages, 50), 1) << " p95 "
               << Num(bt::Percentile(pages, 95), 1) << "\n"
-              << "Streaming (" << counts[Profile::Stream] << "): " << Num(streamRx, 2) << " of "
-              << Num(streamDemand, 2) << " Mbit/s\n"
-              << "Downloads (" << counts[Profile::Bulk] << "): " << Num(bulkRx, 2)
+              << "Streaming (" << counts[Profile::Stream] << "): " << Num(streamPct, 1)
+              << " % of video data delivered, " << Num(streamRxMbps, 2) << " Mbit/s\n"
+              << "Downloads (" << counts[Profile::Bulk] << "): " << Num(bulkMbps, 2)
               << " Mbit/s total\n"
               << "PPDUs in window: " << g.ppduTotal << " (DL OFDMA " << g.ppduDlMu
               << ", UL OFDMA " << g.ppduUlMu << ")\n";
 
     auto b = [](bool v) { return std::string(v ? "true" : "false"); };
     std::ostringstream r;
-    r << c.standard << "," << Num(c.roomX, 1) << "," << Num(c.roomY, 1) << ","
-      << Num(c.stacksShare, 2) << "," << Num(c.shelfLoss, 1) << "," << c.apsX << "," << c.apsY
-      << "," << c.students << "," << c.numDevices << "," << c.probes << "," << c.width << ","
-      << c.channels << "," << Num(c.apTxPower, 1) << "," << Num(c.staTxPower, 1) << ","
-      << c.apAntennas << "," << c.staAntennas << "," << c.rateControl << "," << c.mcs << ","
-      << c.gi << "," << Num(c.shadowing, 1) << "," << (c.isAx ? b(c.ofdma) : "") << ","
-      << (c.ofdma ? std::to_string(c.muStas) : "") << "," << (c.ofdma ? b(c.ulOfdma) : "")
-      << "," << (c.ofdma ? Num(c.muEdcaTimer, 3) : "") << ","
+    r << c.standard << "," << c.layout << "," << c.load << "," << Num(c.roomX, 1) << ","
+      << Num(c.roomY, 1) << "," << c.apsX << "," << c.apsY << "," << c.people << ","
+      << c.numDevices << "," << c.probes << "," << Num(c.zoneShare, 2) << ","
+      << Num(c.wallLoss, 1) << "," << Num(c.shelfLoss, 1) << "," << c.propagation << ","
+      << c.width << "," << c.channels << "," << Num(c.apTxPower, 1) << ","
+      << Num(c.staTxPower, 1) << "," << c.apAntennas << "," << c.staAntennas << ","
+      << c.rateControl << "," << c.mcs << "," << c.gi << "," << Num(c.shadowing, 1) << ","
+      << (c.isAx ? b(c.ofdma) : "") << "," << (c.ofdma ? std::to_string(c.muStas) : "") << ","
+      << (c.ofdma ? b(c.ulOfdma) : "") << "," << (c.ofdma ? Num(c.muEdcaTimer, 3) : "") << ","
       << (c.isAx ? (c.obssPd != 0 ? Num(c.obssPd, 1) : "off") : "") << ","
       << (c.isAx ? Num(c.wifi5ClientShare, 2) : "") << "," << Num(c.webShare, 3) << ","
       << Num(c.streamShare, 3) << "," << Num(c.callShare, 3) << "," << Num(c.bulkShare, 3)
@@ -730,18 +891,20 @@ Report(double wallSeconds)
       // results
       << Num(g.assocTime, 4) << "," << counts[Profile::Web] << "," << counts[Profile::Stream]
       << "," << counts[Profile::Call] << "," << counts[Profile::Bulk] << ","
-      << counts[Profile::Idle] << "," << g.coChannelAps << "," << g.pingsSent << ","
-      << rtts.size() << "," << Num(pingLoss) << "," << Num(bt::Percentile(rtts, 50)) << ","
+      << counts[Profile::Idle] << "," << g.coChannelAps << "," << (callN + streamN + webN)
+      << "," << Num(usersOk, 2) << ","
+      << Num(pct(callOk, callN), 2) << "," << Num(pct(streamOk, streamN), 2) << ","
+      << Num(pct(webOk, webN), 2) << "," << g.pingsSent << "," << rtts.size() << ","
+      << Num(pingLoss) << "," << Num(bt::Percentile(rtts, 50)) << ","
       << Num(bt::Percentile(rtts, 95)) << "," << Num(bt::Percentile(rtts, 99)) << ","
-      << Num(bt::Mean(rtts)) << "," << Num(rtts.empty() ? nan : rtts.back()) << ","
-      << g.callSent << "," << Num(callLoss) << "," << Num(callLate) << ","
-      << Num(bt::Percentile(delays, 50)) << "," << Num(bt::Percentile(delays, 95)) << ","
-      << Num(bt::Percentile(delays, 99)) << "," << Num(bt::Mean(g.callIpdv)) << ","
-      << pages.size() << "," << Num(bt::Mean(pages), 2) << ","
+      << Num(pingMean) << "," << Num(rtts.empty() ? nan : rtts.back()) << "," << Num(pingStd)
+      << "," << Num(pingMean > 0 ? 100.0 * pingStd / pingMean : nan, 2) << "," << callSent
+      << "," << Num(callLoss) << "," << Num(callLate) << "," << Num(bt::Percentile(delays, 50))
+      << "," << Num(bt::Percentile(delays, 95)) << "," << Num(bt::Percentile(delays, 99)) << ","
+      << Num(bt::Mean(ipdv)) << "," << pages.size() << "," << Num(bt::Mean(pages), 2) << ","
       << Num(bt::Percentile(pages, 50), 2) << "," << Num(bt::Percentile(pages, 95), 2) << ","
-      << Num(streamDemand) << "," << Num(streamRx) << ","
-      << Num(streamDemand > 0 ? 100.0 * streamRx / streamDemand : nan, 2) << ","
-      << Num(bulkRx) << "," << g.ppduTotal << "," << g.ppduDlMu << "," << g.ppduUlMu << ","
+      << Num(streamDemand) << "," << Num(streamRxMbps) << "," << Num(streamPct, 2) << ","
+      << Num(bulkMbps) << "," << g.ppduTotal << "," << g.ppduDlMu << "," << g.ppduUlMu << ","
       << Num(wallSeconds, 1);
 
     std::ofstream out(c.output, std::ios::app);
@@ -749,44 +912,73 @@ Report(double wallSeconds)
     std::cout << "Row appended to " << c.output << "\n";
 }
 
-// ------------------------------------------------------------------ setup
+// ------------------------------------------------------------------ venue
 
-// Places APs, shelves, students and probes; picks each device's profile.
-// Uses its own random stream so the room is identical for both standards.
-std::vector<Segment>
-BuildRoom(std::vector<Vector>& apPos)
+struct Zone
 {
-    SimConfig& c = g.cfg;
-    auto rng = CreateObject<UniformRandomVariable>();
-    rng->SetStream(1);
+    double x0, y0, x1, y1; // rectangle
+    double z;              // device height (m)
+};
 
+// Builds the floor plan: AP positions, obstacles, and the zones people sit in
+// (first: main zone, second: the zone --zoneShare refers to).
+std::vector<Obstacle>
+BuildVenue(std::vector<Vector>& apPos, std::vector<Zone>& zones)
+{
+    const SimConfig& c = g.cfg;
     for (uint32_t j = 0; j < c.apsY; ++j)
         for (uint32_t i = 0; i < c.apsX; ++i)
             apPos.emplace_back((i + 0.5) * c.roomX / c.apsX, (j + 0.5) * c.roomY / c.apsY,
                                c.apHeight);
 
-    // Shelf rows run across the room (parallel to y) in the stacks, with a 2 m
-    // cross aisle at each end.
-    const double stacksX0 = c.roomX * (1.0 - c.stacksShare);
-    std::vector<Segment> shelves;
-    const uint32_t rows = static_cast<uint32_t>(std::floor((c.roomX - stacksX0) / c.shelfSpacing));
-    for (uint32_t k = 0; k < rows; ++k) {
-        const double x = stacksX0 + (k + 0.5) * c.shelfSpacing;
-        shelves.push_back({x, 2.0, x, c.roomY - 2.0});
-    }
-
-    auto seat = [&](bool inStacks) {
-        if (inStacks && rows >= 2) {
-            // Standing in an aisle between two shelf rows, phone or laptop in hand.
-            const uint32_t aisle = static_cast<uint32_t>(rng->GetInteger(0, rows - 2));
-            const double x = stacksX0 + (aisle + 1.0) * c.shelfSpacing;
-            return Vector(x, rng->GetValue(2.0, c.roomY - 2.0), 1.2);
+    std::vector<Obstacle> obs;
+    const double X = c.roomX, Y = c.roomY;
+    if (c.layout == "library") {
+        // Reading hall, then book stacks in the last 35% of the length: shelf rows
+        // (2 m tall) every 2 m across the room, with a 2 m cross aisle at each end.
+        // People in the stacks stand in the aisles between rows.
+        const double sx = X * 0.65;
+        zones.push_back({0.5, 0.5, sx - 0.5, Y - 0.5, 0.8});
+        const uint32_t rows = static_cast<uint32_t>(std::floor((X - sx) / 2.0));
+        for (uint32_t k = 0; k < rows; ++k) {
+            const double x = sx + (k + 0.5) * 2.0;
+            obs.push_back({x, 2.0, x, Y - 2.0, 2.0, c.shelfLoss});
         }
-        // Seated at a desk in the reading hall.
-        return Vector(rng->GetValue(0.5, std::max(1.0, stacksX0 - 0.5)),
-                      rng->GetValue(0.5, c.roomY - 0.5), 0.8);
-    };
+        zones.push_back({sx + 1.0, 2.0, sx + std::max(1.0, rows - 1.0) * 2.0, Y - 2.0, 1.2});
+    } else if (c.layout == "office") {
+        // Open-plan desks; along the far long side a row of 5 x 5 m meeting rooms
+        // with full-height walls (front wall and walls between rooms).
+        const double my = Y - 5.0;
+        zones.push_back({0.5, 0.5, X - 0.5, my - 0.5, 0.8});
+        obs.push_back({0.0, my, X, my, 100.0, c.wallLoss});
+        for (double x = 5.0; x < X - 0.1; x += 5.0) obs.push_back({x, my, x, Y, 100.0, c.wallLoss});
+        zones.push_back({0.5, my + 0.5, X - 0.5, Y - 0.5, 0.8});
+    } else {
+        // Lecture hall: seating from 3 m behind the front wall to the back.
+        zones.push_back({1.0, 3.0, X - 1.0, Y - 0.5, 0.8});
+        zones.push_back(zones.back());
+    }
+    return obs;
+}
 
+// Places people and probes and picks each device's activity. Uses its own random
+// stream so the venue is identical for both standards with the same --run.
+void
+PlacePeople(const std::vector<Zone>& zones)
+{
+    SimConfig& c = g.cfg;
+    auto rng = CreateObject<UniformRandomVariable>();
+    rng->SetStream(1);
+
+    auto at = [&](const Zone& z) {
+        Vector v(rng->GetValue(z.x0, z.x1), rng->GetValue(z.y0, z.y1), z.z);
+        if (c.layout == "library" && &z == &zones[1]) {
+            // Snap to the middle of the aisle between two shelf rows.
+            const double sx = c.roomX * 0.65;
+            v.x = sx + 2.0 * std::max(1.0, std::round((v.x - sx) / 2.0));
+        }
+        return v;
+    };
     auto pickProfile = [&]() {
         const double u = rng->GetValue(0.0, 1.0);
         double acc = c.webShare;
@@ -797,15 +989,15 @@ BuildRoom(std::vector<Vector>& apPos)
         return Profile::Idle;
     };
 
-    // Students: the first device at the student's seat, any extra device within
-    // 30 cm of it. A fractional devicesPerStudent gives some students two devices.
+    // The first device at the person's seat, any extra device within 30 cm of it.
+    // A fractional devicesPerPerson gives some people one more device.
     uint32_t placed = 0;
-    for (uint32_t s = 0; s < c.students && placed < c.numDevices; ++s) {
-        const Vector base = seat(rng->GetValue(0.0, 1.0) < c.stacksStudentShare);
+    for (uint32_t s = 0; s < c.people && placed < c.numDevices; ++s) {
+        const Vector base = at(rng->GetValue(0.0, 1.0) < c.zoneShare ? zones[1] : zones[0]);
         const uint32_t left = c.numDevices - placed;
-        const uint32_t studentsLeft = c.students - s;
-        uint32_t n = left / studentsLeft + (rng->GetValue(0.0, 1.0) <
-                                            double(left % studentsLeft) / studentsLeft ? 1 : 0);
+        const uint32_t peopleLeft = c.people - s;
+        uint32_t n = left / peopleLeft +
+                     (rng->GetValue(0.0, 1.0) < double(left % peopleLeft) / peopleLeft ? 1 : 0);
         n = std::max<uint32_t>(1, std::min(n, left));
         for (uint32_t k = 0; k < n; ++k) {
             Device d;
@@ -819,14 +1011,13 @@ BuildRoom(std::vector<Vector>& apPos)
         placed += n;
     }
     c.numDevices = placed;
-    // Probes: monitoring sensors at random desks; always the network's own standard.
+    // Probes: monitoring sensors in the main zone; always the network's own standard.
     for (uint32_t p = 0; p < c.probes; ++p) {
         Device d;
-        d.pos = seat(false);
+        d.pos = at(zones[0]);
         d.profile = Profile::Probe;
         g.devs.push_back(d);
     }
-    return shelves;
 }
 
 // Greedy channel plan: each AP takes the channel whose nearest co-channel AP is
@@ -878,6 +1069,19 @@ SetRateManager(WifiHelper& wifi, bool ax)
     }
 }
 
+void
+SaveNs3Config(const std::string& path)
+{
+    // Every attribute default and the attributes of every object (nodes, devices,
+    // MACs, PHYs, queues, applications) as plain text.
+    Config::SetDefault("ns3::ConfigStore::Filename", StringValue(path));
+    Config::SetDefault("ns3::ConfigStore::FileFormat", StringValue("RawText"));
+    Config::SetDefault("ns3::ConfigStore::Mode", StringValue("Save"));
+    ConfigStore store;
+    store.ConfigureDefaults();
+    store.ConfigureAttributes();
+}
+
 } // namespace
 
 // ------------------------------------------------------------------ main
@@ -889,35 +1093,41 @@ main(int argc, char* argv[])
     SimConfig& c = g.cfg;
 
     CommandLine cmd(__FILE__);
-    cmd.Usage("Wi-Fi 5 vs Wi-Fi 6 in a busy university library (multi-AP, mixed traffic).");
+    cmd.Usage("Wi-Fi 5 vs Wi-Fi 6 in a high-density venue (library, office or lecture hall).\n"
+              "Options shown with -1 or 0 take the layout's default (see README).");
     cmd.AddValue("standard", "ac (Wi-Fi 5) or ax (Wi-Fi 6)", c.standard);
-    cmd.AddValue("roomX", "Floor length in m (book stacks at the far end)", c.roomX);
-    cmd.AddValue("roomY", "Floor width in m", c.roomY);
-    cmd.AddValue("stacksShare", "Share of the floor length used by book stacks", c.stacksShare);
-    cmd.AddValue("shelfSpacing", "Distance between shelf rows in m", c.shelfSpacing);
-    cmd.AddValue("shelfHeight", "Shelf height in m", c.shelfHeight);
-    cmd.AddValue("shelfLoss", "Loss per shelf row crossed in dB", c.shelfLoss);
-    cmd.AddValue("apsX", "APs along the length", c.apsX);
-    cmd.AddValue("apsY", "APs along the width", c.apsY);
+    cmd.AddValue("layout", "library, office or lecture", c.layout);
+    cmd.AddValue("roomX", "Floor length in m (layout default if < 0)", c.roomX);
+    cmd.AddValue("roomY", "Floor width in m (layout default if < 0)", c.roomY);
+    cmd.AddValue("apsX", "APs along the length (0 = layout default)", c.apsX);
+    cmd.AddValue("apsY", "APs along the width (0 = layout default)", c.apsY);
     cmd.AddValue("apHeight", "AP mounting height in m", c.apHeight);
-    cmd.AddValue("students", "Students present", c.students);
-    cmd.AddValue("devicesPerStudent", "Wi-Fi devices per student (1..3, fractional ok)",
-                 c.devicesPerStudent);
-    cmd.AddValue("stacksStudentShare", "Share of students standing in the stacks",
-                 c.stacksStudentShare);
+    cmd.AddValue("people", "People present (0 = layout default)", c.people);
+    cmd.AddValue("devicesPerPerson", "Wi-Fi devices per person, 1..3 (< 0 = layout default)",
+                 c.devicesPerPerson);
+    cmd.AddValue("zoneShare",
+                 "Share of people in the second zone: library stacks, office meeting rooms "
+                 "(< 0 = layout default)",
+                 c.zoneShare);
+    cmd.AddValue("wallLoss", "Loss per wall in dB", c.wallLoss);
+    cmd.AddValue("shelfLoss", "Loss per shelf row in dB", c.shelfLoss);
     cmd.AddValue("probes", "Ping probe devices (0 = 2 per AP)", c.probes);
+    cmd.AddValue("propagation", "Path loss: tgax, itu1238 or logdistance", c.propagation);
     cmd.AddValue("width", "Channel width in MHz: 20, 40, 80, 160", c.width);
     cmd.AddValue("channels", "Distinct non-DFS channels in the plan", c.channels);
     cmd.AddValue("apTxPower", "AP transmit power in dBm", c.apTxPower);
-    cmd.AddValue("staTxPower", "Client transmit power in dBm", c.staTxPower);
+    cmd.AddValue("staTxPower", "Device transmit power in dBm", c.staTxPower);
     cmd.AddValue("apAntennas", "AP antennas = spatial streams (1-4)", c.apAntennas);
-    cmd.AddValue("staAntennas", "Client antennas = spatial streams (1-4)", c.staAntennas);
-    cmd.AddValue("rateControl", "ideal (best rate for the measured SNR), thompson (Thompson sampling; needs equal antennas), minstrel (Minstrel-HT; under-performs for ax in ns-3), constant (--mcs)",
+    cmd.AddValue("staAntennas", "Device antennas = spatial streams (1-4)", c.staAntennas);
+    cmd.AddValue("rateControl",
+                 "ideal (best rate for the measured SNR), thompson (needs equal antennas), "
+                 "minstrel (under-performs for ax in ns-3), constant (--mcs)",
                  c.rateControl);
     cmd.AddValue("mcs", "MCS with --rateControl=constant", c.mcs);
     cmd.AddValue("gi", "Guard interval in ns, or auto (ac 400, ax 800)", c.gi);
     cmd.AddValue("shadowing", "Log-normal shadowing std dev in dB (0 = off)", c.shadowing);
-    cmd.AddValue("ofdma", "ax: OFDMA (AP multi-user scheduler)", c.ofdma);
+    cmd.AddValue("ofdma", "ax: OFDMA with ns-3's round-robin scheduler (off by default, see README)",
+                 c.ofdma);
     cmd.AddValue("muStas", "ax: max clients per OFDMA transmission", c.muStas);
     cmd.AddValue("ulOfdma", "ax: trigger-based UL OFDMA", c.ulOfdma);
     cmd.AddValue("muEdcaTimer", "ax: MU EDCA timer in ms (0 = off)", c.muEdcaTimer);
@@ -925,12 +1135,23 @@ main(int argc, char* argv[])
                  c.obssPd);
     cmd.AddValue("wifi5ClientShare", "ax: share of devices that only support Wi-Fi 5",
                  c.wifi5ClientShare);
-    cmd.AddValue("webShare", "Share of devices browsing the web", c.webShare);
-    cmd.AddValue("streamShare", "Share of devices streaming video", c.streamShare);
-    cmd.AddValue("callShare", "Share of devices in a video call", c.callShare);
-    cmd.AddValue("bulkShare", "Share of devices downloading a large file", c.bulkShare);
+    cmd.AddValue("load", "Traffic mix: light, typical or heavy (sets the shares not given)",
+                 c.load);
+    cmd.AddValue("webShare", "Share of devices browsing the web (< 0 = from --load)", c.webShare);
+    cmd.AddValue("streamShare", "Share of devices streaming video (< 0 = from --load)",
+                 c.streamShare);
+    cmd.AddValue("callShare", "Share of devices in a video call (< 0 = from --load)",
+                 c.callShare);
+    cmd.AddValue("bulkShare", "Share of devices downloading a large file (< 0 = from --load)",
+                 c.bulkShare);
     cmd.AddValue("streamMbps", "Average video bitrate in Mbit/s", c.streamMbps);
     cmd.AddValue("callMbps", "Video call rate per direction in Mbit/s", c.callMbps);
+    cmd.AddValue("callMaxLoss", "Requirement: video call loss in %", c.callMaxLoss);
+    cmd.AddValue("callMaxDelay", "Requirement: video call p95 one-way delay in ms",
+                 c.callMaxDelay);
+    cmd.AddValue("callMaxJitter", "Requirement: video call jitter in ms", c.callMaxJitter);
+    cmd.AddValue("streamMinPct", "Requirement: % of video data delivered", c.streamMinPct);
+    cmd.AddValue("webMaxLoad", "Requirement: page load time in s", c.webMaxLoad);
     cmd.AddValue("pingInterval", "Probe ping interval in s", c.pingInterval);
     cmd.AddValue("pingSize", "Probe ping payload in bytes", c.pingSize);
     cmd.AddValue("pingTarget", "gateway (local router) or server (across the WAN)",
@@ -941,9 +1162,11 @@ main(int argc, char* argv[])
     cmd.AddValue("drain", "Seconds after the window for late packets", c.drain);
     cmd.AddValue("assocTimeout", "Fail if not all devices associated by then (s)",
                  c.assocTimeout);
-    cmd.AddValue("run", "RNG run number (independent replication; same room for ac and ax)",
+    cmd.AddValue("run", "RNG run number (independent replication; same venue for ac and ax)",
                  c.run);
     cmd.AddValue("output", "CSV file to append the result row to", c.output);
+    cmd.AddValue("saveConfig", "Write every ns-3 attribute of this run to this file",
+                 c.saveConfig);
     cmd.Parse(argc, argv);
 
     if (std::string e = Validate(c); !e.empty()) {
@@ -963,17 +1186,20 @@ main(int argc, char* argv[])
     Config::SetDefault("ns3::TcpSocket::SndBufSize", UintegerValue(4 << 20));
     Config::SetDefault("ns3::TcpSocket::RcvBufSize", UintegerValue(4 << 20));
 
-    // --- Room, people, channel plan.
+    // --- Venue, people, channel plan.
     std::vector<Vector> apPos;
-    std::vector<Segment> shelves = BuildRoom(apPos);
+    std::vector<Zone> zones;
+    std::vector<Obstacle> obstacles = BuildVenue(apPos, zones);
+    PlacePeople(zones);
     PlanChannels(apPos);
     const uint32_t nAps = apPos.size();
 
-    std::cout << "Library " << c.roomX << " x " << c.roomY << " m, 802.11" << c.standard
-              << ", " << nAps << " APs on " << c.channels << " x " << c.width << " MHz ("
-              << g.coChannelAps << " with a co-channel neighbour), " << c.students
-              << " students, " << c.numDevices << " devices + " << c.probes << " probes, run "
-              << c.run << std::endl;
+    std::cout << "Venue " << c.layout << " " << c.roomX << " x " << c.roomY << " m, 802.11"
+              << c.standard << ", " << nAps << " APs on " << c.channels << " x " << c.width
+              << " MHz (" << g.coChannelAps << " with a co-channel neighbour), " << c.people
+              << " people, " << c.numDevices << " devices + " << c.probes << " probes, "
+              << c.load << " load, " << c.propagation << " path loss, run " << c.run
+              << std::endl;
 
     g.apNodes.Create(nAps);
     g.devNodes.Create(g.devs.size());
@@ -991,15 +1217,25 @@ main(int argc, char* argv[])
 
     // --- Radio medium: one spectrum channel object per 5 GHz channel in the plan,
     // all with the same propagation model. APs on the same channel (and their
-    // clients) interfere with each other; leakage between adjacent channels is not
+    // devices) interfere with each other; leakage between adjacent channels is not
     // modelled. (With one shared medium ns-3.49's PHY aborts on overlapping
     // receptions from adjacent channels in large scenarios.)
-    auto loss = CreateObject<LibraryLossModel>();
-    loss->Configure(5.5, c.shadowing, c.shelfLoss, c.shelfHeight, shelves, c.run);
+    //
+    // Signals weaker than the receiver sensitivity are not delivered (MaxLossDb):
+    // they cannot be detected (preamble detection needs -82 dBm), are 5+ dB below
+    // the noise floor, and skipping them saves simulation time. They were also the
+    // most common trigger of the ns-3.49 CCA bug fixed by
+    // patches/ns-3.49-wifi-cca-update.patch. Sensitivity: WifiPhy's -101 dBm per
+    // 20 MHz, scaled to the widest PPDU, with 1 dB margin.
+    const double sensitivityDbm = -101.0 + 10.0 * std::log10(c.width / 20.0);
+    const double maxLossDb = std::min(c.apTxPower, c.staTxPower) - sensitivityDbm - 1.0;
+    auto loss = CreateObject<VenueLossModel>();
+    loss->Configure(c.propagation, 5.5, c.shadowing, obstacles, c.run);
     std::map<uint16_t, Ptr<MultiModelSpectrumChannel>> media;
     for (uint16_t ch : g.apChannel) {
         if (media.count(ch)) continue;
         auto medium = CreateObject<MultiModelSpectrumChannel>();
+        medium->SetAttribute("MaxLossDb", DoubleValue(maxLossDb));
         medium->AddPropagationLossModel(loss);
         medium->SetPropagationDelayModel(CreateObject<ConstantSpeedPropagationDelayModel>());
         media[ch] = medium;
@@ -1048,7 +1284,6 @@ main(int argc, char* argv[])
     WifiHelper wifi5Wifi = makeHelper(false);
 
     SpectrumWifiPhyHelper phy;
-
     Config::SetDefault("ns3::WifiDefaultAckManager::DlMuAckSequenceType",
                        EnumValue(WifiAcknowledgment::DL_MU_BAR_BA_SEQUENCE));
 
@@ -1058,7 +1293,7 @@ main(int argc, char* argv[])
 
     int64_t stream = 100;
     for (uint32_t a = 0; a < nAps; ++a) {
-        const Ssid ssid("library-" + std::to_string(a));
+        const Ssid ssid("venue-" + std::to_string(a));
         phy.SetChannel(media[g.apChannel[a]]);
         phy.Set("ChannelSettings", StringValue("{" + std::to_string(g.apChannel[a]) + ", " +
                                                std::to_string(c.width) + ", BAND_5GHZ, 0}"));
@@ -1130,7 +1365,7 @@ main(int argc, char* argv[])
 
     for (uint32_t a = 0; a < nAps; ++a) {
         Ptr<Node> ap = g.apNodes.Get(a);
-        // BSS subnet 10.<a+1>.0.0/16: AP .0.1, then its clients.
+        // BSS subnet 10.<a+1>.0.0/16: AP .0.1, then its devices.
         std::ostringstream net;
         net << "10." << (a + 1) << ".0.0";
         ip.SetBase(net.str().c_str(), "255.255.0.0");
@@ -1170,6 +1405,8 @@ main(int argc, char* argv[])
     Config::Connect("/NodeList/*/DeviceList/*/$ns3::WifiNetDevice/Phy/PhyTxPsduBegin",
                     MakeCallback(&OnPhyTx));
     Simulator::Schedule(Seconds(c.assocTimeout), &OnAssocTimeout);
+
+    if (!c.saveConfig.empty()) SaveNs3Config(c.saveConfig);
 
     Simulator::Run();
     Simulator::Destroy();

@@ -3,7 +3,7 @@
 
     aggregate.py FILE.csv [FILE.csv ...] [--out summary.csv]
 
-Works for both programs (wifi-ping and library). In their CSV files every column
+Works for both programs (wifi-ping and venue). In their CSV files every column
 before "run" is configuration and every column after it is a result. Rows are
 grouped by the configuration; each group's runs are treated as independent
 replications. The confidence interval uses Student's t distribution. Only the
@@ -25,8 +25,8 @@ TABLE = [
     # wifi-ping
     ("lossPct", "loss %"), ("rttP50", "p50 ms"), ("rttP95", "p95 ms"), ("rttP99", "p99 ms"),
     ("rttMean", "mean ms"), ("bgUpRxMbps", "up Mbit/s"), ("bgDownRxMbps", "down Mbit/s"),
-    # library
-    ("pingP50", "ping p50"), ("pingP95", "ping p95"), ("pingLossPct", "ping loss %"),
+    # venue
+    ("usersOkPct", "users OK %"), ("pingP50", "ping p50"), ("pingP95", "ping p95"), ("pingLossPct", "ping loss %"),
     ("callDelayP95", "call p95 ms"), ("callLossPct", "call loss %"),
     ("webLoadP95", "web p95 ms"), ("streamPct", "stream %"), ("bulkRxMbps", "bulk Mbit/s"),
 ]

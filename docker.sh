@@ -6,7 +6,8 @@
 #   ./docker.sh <run.sh command> ...     anything run.sh accepts, e.g.
 #       ./docker.sh test
 #       ./docker.sh sim --standard=ac --numClients=20
-#       ./docker.sh library --standard=ax
+#       ./docker.sh venue --layout=office --standard=ax
+#       ./docker.sh scenario library-load
 #       ./docker.sh sweep --out=results/s1 --standard=ac,ax --numClients=10,20
 #
 # The repository is mounted at /work, so results land in ./results on the host
@@ -20,7 +21,7 @@ TTY=(); [ -t 0 ] && [ -t 1 ] && TTY=(-it)   # lets Ctrl-C stop a sweep cleanly
 
 case "${1:-}" in
   build)
-    docker build -t "$IMAGE" --build-arg JOBS="${JOBS:-2}" "$HERE/docker"
+    docker build -t "$IMAGE" --build-arg JOBS="${JOBS:-2}" -f "$HERE/docker/Dockerfile" "$HERE"
     ;;
   shell)
     docker run --rm -it -v "$HERE:/work" --entrypoint bash "$IMAGE"

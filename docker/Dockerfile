@@ -1,4 +1,4 @@
-# ns-3 environment for the Wi-Fi 5 / Wi-Fi 6 simulations (wifi-ping and library).
+# ns-3 environment for the Wi-Fi 5 / Wi-Fi 6 simulations (wifi-ping and venue).
 #
 # The image contains only ns-3; the simulation sources are mounted at /work at
 # run time (see ../docker.sh), so editing sim/*.cc needs no image rebuild.
@@ -20,11 +20,14 @@ RUN git clone --depth 1 --branch ns-${NS3_VERSION} \
  && rm -rf ns-${NS3_VERSION}/.git
 
 WORKDIR /opt/ns-${NS3_VERSION}
+# Fixes to ns-3 itself (see patches/ and README, "Workarounds").
+COPY patches/ /tmp/patches/
+RUN for p in /tmp/patches/*.patch; do git apply -p1 "$p" || exit 1; done
 # Only the modules the simulations use. "release" = -O3 with asserts/logging off,
 # like "optimized" but without -march=native, so the image runs on any CPU of the
 # same architecture.
 RUN ./ns3 configure --build-profile=release \
-        --enable-modules="core;network;internet;wifi;mobility;internet-apps;applications;point-to-point;propagation;spectrum" \
+        --enable-modules="core;network;internet;wifi;mobility;internet-apps;applications;point-to-point;propagation;spectrum;config-store" \
         --disable-examples --disable-tests \
  && ./ns3 build -j ${JOBS}
 

@@ -1,0 +1,70 @@
+diff --git a/src/wifi/model/he/he-phy.cc b/src/wifi/model/he/he-phy.cc
+index 778a869..8adfd0b 100644
+--- a/src/wifi/model/he/he-phy.cc
++++ b/src/wifi/model/he/he-phy.cc
+@@ -1143,6 +1143,13 @@ HePhy::SwitchMaybeToCcaBusy(const Ptr<const WifiPpdu> ppdu /* = nullptr */)
+         return;
+     }
+ 
++    // BT-PATCH(cca-update): see PhyEntity::SwitchMaybeToCcaBusy. Both updates below
++    // end the CCA-busy period on the primary channel.
++    if (IsReceptionInProgress())
++    {
++        return;
++    }
++
+     // avoid spurious notification if the channel width changed
+     if (m_lastPer20MHzDurations.size() != per20MHzDurations.size())
+     {
+diff --git a/src/wifi/model/phy-entity.cc b/src/wifi/model/phy-entity.cc
+index e8453ab..c1a0f6e 100644
+--- a/src/wifi/model/phy-entity.cc
++++ b/src/wifi/model/phy-entity.cc
+@@ -1347,6 +1347,14 @@ PhyEntity::SwitchMaybeToCcaBusy(const Ptr<const WifiPpdu> ppdu)
+         return;
+     }
+ 
++    // BT-PATCH(cca-update): ending the CCA-busy period here while a PPDU is being
++    // received switched the PHY to IDLE mid-reception, so the next PPDU started a
++    // second, parallel reception ("Invalid WifiPhy state RX" / crash).
++    if (IsReceptionInProgress())
++    {
++        return;
++    }
++
+     if (m_wifiPhy->IsStateCcaBusy())
+     {
+         NS_LOG_DEBUG("Update CCA indication");
+@@ -1358,6 +1366,12 @@ PhyEntity::SwitchMaybeToCcaBusy(const Ptr<const WifiPpdu> ppdu)
+     }
+ }
+ 
++bool
++PhyEntity::IsReceptionInProgress() const
++{
++    return m_wifiPhy->m_currentEvent || !m_wifiPhy->m_currentPreambleEvents.empty();
++}
++
+ PhyEntity::CcaIndication
+ PhyEntity::GetCcaIndication(const Ptr<const WifiPpdu> ppdu)
+ {
+diff --git a/src/wifi/model/phy-entity.h b/src/wifi/model/phy-entity.h
+index 38d932f..ca44b48 100644
+--- a/src/wifi/model/phy-entity.h
++++ b/src/wifi/model/phy-entity.h
+@@ -485,6 +485,15 @@ class WIFI_EXPORT PhyEntity
+     virtual Time GetMaxDelayPpduSameUid(const WifiTxVector& txVector);
+ 
+   protected:
++    /**
++     * BT-PATCH(cca-update): whether a PPDU is being received (preamble detection
++     * or PHY header decoding in progress). While it is, a CCA re-evaluation must
++     * not end the CCA-busy period: the reception itself keeps the PHY busy.
++     *
++     * @return true if a reception is in progress
++     */
++    bool IsReceptionInProgress() const;
++
+     /**
+      * A map of PPDU field elements per preamble type.
+      * This corresponds to the different PPDU formats introduced by each amendment.
